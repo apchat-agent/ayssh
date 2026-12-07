@@ -3,6 +3,7 @@
 //! Supports generating, loading, and signing with host keys.
 //! Used by the test SSH server for KEXDH_REPLY signatures.
 
+use crate::auth::composite::CompositeKey;
 use crate::error::SshError;
 use bytes::{BufMut, BytesMut};
 
@@ -23,6 +24,8 @@ pub enum HostKeyPair {
     Rsa(Box<rsa::RsaPrivateKey>),
     /// ECDSA host key (curve + signing key bytes)
     Ecdsa(EcdsaCurve, Vec<u8>),
+    /// Composite ML-DSA-87 + ECDSA P-384 host key
+    MlDsa87P384(CompositeKey),
 }
 
 impl HostKeyPair {
@@ -44,6 +47,17 @@ impl HostKeyPair {
         Ok(Self::Rsa(Box::new(private_key)))
     }
 
+    /// Generate a new composite ML-DSA-87 + ECDSA P-384 host key pair
+    pub fn generate_mldsa87_p384() -> Self {
+        use rand::RngCore;
+        let mut seed = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut seed);
+        let scalar = p384::SecretKey::random(&mut rand::rngs::OsRng).to_bytes();
+        let mut scalar_arr = [0u8; 48];
+        scalar_arr.copy_from_slice(&scalar);
+        Self::MlDsa87P384(CompositeKey::new(seed, scalar_arr))
+    }
+
     /// Generate a new ECDSA P-256 host key pair
     pub fn generate_ecdsa_p256() -> Self {
         let secret = p256::SecretKey::random(&mut rand::rngs::OsRng);
@@ -60,6 +74,18 @@ impl HostKeyPair {
     pub fn generate_ecdsa_p521() -> Self {
         let secret = p521::SecretKey::random(&mut rand::rngs::OsRng);
         Self::Ecdsa(EcdsaCurve::Nistp521, secret.to_bytes().to_vec())
+    }
+
+    /// Load an ssh-mldsa87-p384 key from OpenSSH private key format
+    pub fn load_openssh_mldsa87_p384(path: &std::path::Path) -> Result<Self, SshError> {
+        let key_data = std::fs::read(path)
+            .map_err(|e| SshError::IoError(e))?;
+        let pem_content = String::from_utf8_lossy(&key_data);
+        let private_key = crate::auth::key::PrivateKey::parse_pem(&pem_content)?;
+        match private_key {
+            crate::auth::key::PrivateKey::Composite(key) => Ok(Self::MlDsa87P384(key)),
+            _ => Err(SshError::CryptoError("Expected composite mldsa87-p384 key".to_string())),
+        }
     }
 
     /// Load an ECDSA key from OpenSSH private key format
@@ -101,6 +127,7 @@ impl HostKeyPair {
             Self::Ecdsa(EcdsaCurve::Nistp256, _) => "ecdsa-sha2-nistp256",
             Self::Ecdsa(EcdsaCurve::Nistp384, _) => "ecdsa-sha2-nistp384",
             Self::Ecdsa(EcdsaCurve::Nistp521, _) => "ecdsa-sha2-nistp521",
+            Self::MlDsa87P384(_) => "ssh-mldsa87-p384",
         }
     }
 
@@ -112,6 +139,7 @@ impl HostKeyPair {
             Self::Ecdsa(EcdsaCurve::Nistp256, _) => &["ecdsa-sha2-nistp256"],
             Self::Ecdsa(EcdsaCurve::Nistp384, _) => &["ecdsa-sha2-nistp384"],
             Self::Ecdsa(EcdsaCurve::Nistp521, _) => &["ecdsa-sha2-nistp521"],
+            Self::MlDsa87P384(_) => &["ssh-mldsa87-p384"],
         }
     }
 
@@ -140,6 +168,11 @@ impl HostKeyPair {
                 // Modulus n (as mpint)
                 let n = private_key.n().to_bytes_be();
                 put_mpint(&mut buf, &n);
+            }
+            Self::MlDsa87P384(key) => {
+                // Composite public key: string(algo) || string(mldsa_pk || string(Q))
+                buf.extend_from_slice(&key.ssh_public_key_blob());
+                return buf.to_vec();
             }
             Self::Ecdsa(curve, scalar) => {
                 let (algo, curve_name, pubkey_bytes) = match curve {
@@ -216,6 +249,15 @@ impl HostKeyPair {
                 buf.put_u32(sig_bytes.len() as u32);
                 buf.put_slice(&sig_bytes);
             }
+            Self::MlDsa87P384(key) => {
+                use crate::auth::composite;
+                let sig_blob = composite::sign(key, data)?;
+                let algorithm = b"ssh-mldsa87-p384";
+                buf.put_u32(algorithm.len() as u32);
+                buf.put_slice(algorithm);
+                buf.put_u32(sig_blob.len() as u32);
+                buf.put_slice(&sig_blob);
+            }
             Self::Ecdsa(curve, scalar) => {
                 use signature::Signer;
 
@@ -264,6 +306,7 @@ impl std::fmt::Debug for HostKeyPair {
             Self::Ed25519(_) => write!(f, "HostKeyPair::Ed25519(...)"),
             Self::Rsa(_) => write!(f, "HostKeyPair::Rsa(...)"),
             Self::Ecdsa(curve, _) => write!(f, "HostKeyPair::Ecdsa({:?}, ...)", curve),
+            Self::MlDsa87P384(_) => write!(f, "HostKeyPair::MlDsa87P384(...)"),
         }
     }
 }
