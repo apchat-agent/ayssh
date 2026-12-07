@@ -7,6 +7,7 @@
 //! - Public keys (SSH format)
 
 use base64::Engine as _;
+use crate::auth::composite::{CompositeKey, MLDSA87_PUBLICKEY_LEN, ECDSA_POINT_LEN};
 use crate::error::SshError;
 use rsa::pkcs8::DecodePrivateKey;
 use sha2::{Digest, Sha256};
@@ -21,6 +22,8 @@ pub enum KeyType {
     Ecdsa(EcdsaCurve),
     /// Ed25519 key
     Ed25519,
+    /// Composite ML-DSA-87 + ECDSA P-384 key
+    Composite,
 }
 
 /// ECDSA curves
@@ -43,6 +46,8 @@ pub enum PrivateKey {
     Ecdsa(EcdsaCurve, Vec<u8>),
     /// Ed25519 private key
     Ed25519(ed25519_dalek::SigningKey),
+    /// Composite ML-DSA-87 + ECDSA P-384 private key
+    Composite(CompositeKey),
 }
 
 /// Parsed public key
@@ -389,6 +394,107 @@ impl PrivateKey {
                 let rsa_key = Self::parse_openssh_rsa(&priv_key_blob)?;
                 Ok(PrivateKey::Rsa(rsa_key))
             }
+            "ssh-mldsa87-p384" => {
+                // OpenSSH private key blob format (composite):
+                // uint32 checkint1, uint32 checkint2,
+                // string key_type ("ssh-mldsa87-p384"),
+                // string public_blob (mldsa_pk || string(Q)),
+                // string private_body (seed || mpint(d)), padding
+                let mut ec_cursor = Cursor::new(&priv_key_blob);
+
+                // Skip checkints
+                let mut skip = [0u8; 8];
+                ec_cursor.read_exact(&mut skip)
+                    .map_err(|_| SshError::CryptoError("MLDSA87: cannot read checkints".into()))?;
+
+                // Read key_type string
+                let mut len_buf = [0u8; 4];
+                ec_cursor.read_exact(&mut len_buf)
+                    .map_err(|_| SshError::CryptoError("MLDSA87: cannot read key_type length".into()))?;
+                let kt_len = u32::from_be_bytes(len_buf) as usize;
+                let mut kt = vec![0u8; kt_len];
+                ec_cursor.read_exact(&mut kt)
+                    .map_err(|_| SshError::CryptoError("MLDSA87: cannot read key_type".into()))?;
+                if String::from_utf8_lossy(&kt) != "ssh-mldsa87-p384" {
+                    return Err(SshError::CryptoError(format!(
+                        "MLDSA87: unexpected key_type '{}'", String::from_utf8_lossy(&kt)
+                    )));
+                }
+
+                // Read public blob string (validate only)
+                ec_cursor.read_exact(&mut len_buf)
+                    .map_err(|_| SshError::CryptoError("MLDSA87: cannot read public blob length".into()))?;
+                let pub_len = u32::from_be_bytes(len_buf) as usize;
+                let mut pub_blob = vec![0u8; pub_len];
+                ec_cursor.read_exact(&mut pub_blob)
+                    .map_err(|_| SshError::CryptoError(format!("MLDSA87: cannot read public blob (len={})", pub_len)))?;
+
+                // Read private body string
+                ec_cursor.read_exact(&mut len_buf)
+                    .map_err(|_| SshError::CryptoError("MLDSA87: cannot read private body length".into()))?;
+                let sk_len = u32::from_be_bytes(len_buf) as usize;
+                let mut sk = vec![0u8; sk_len];
+                ec_cursor.read_exact(&mut sk)
+                    .map_err(|_| SshError::CryptoError(format!("MLDSA87: cannot read private body (len={})", sk_len)))?;
+
+                if sk.len() < 32 {
+                    return Err(SshError::CryptoError(format!(
+                        "MLDSA87: private body too short: {} bytes", sk.len()
+                    )));
+                }
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&sk[..32]);
+
+                // Read mpint(d)
+                let mut d_cursor = Cursor::new(&sk[32..]);
+                let mut d_len_buf = [0u8; 4];
+                d_cursor.read_exact(&mut d_len_buf)
+                    .map_err(|_| SshError::CryptoError("MLDSA87: cannot read d length".into()))?;
+                let d_len = u32::from_be_bytes(d_len_buf) as usize;
+                let mut d_bytes = vec![0u8; d_len];
+                d_cursor.read_exact(&mut d_bytes)
+                    .map_err(|_| SshError::CryptoError(format!("MLDSA87: cannot read d (len={})", d_len)))?;
+
+                // Strip sign padding (0x00 prefix)
+                let d_bytes = if d_bytes.len() > 1 && d_bytes[0] == 0x00 {
+                    d_bytes[1..].to_vec()
+                } else {
+                    d_bytes
+                };
+                if d_bytes.len() != 48 {
+                    return Err(SshError::CryptoError(format!(
+                        "MLDSA87: d must be 48 bytes after sign-strip, got {}", d_bytes.len()
+                    )));
+                }
+                let mut scalar = [0u8; 48];
+                scalar.copy_from_slice(&d_bytes);
+
+                let key = CompositeKey::new(seed, scalar);
+
+                // Validate: derived public blob (wire) must match the public blob stored in the file
+                let expected = pub_blob; // pk_content: mldsa_pk || string(Q)
+                if expected.len() != MLDSA87_PUBLICKEY_LEN + 4 + ECDSA_POINT_LEN {
+                    return Err(SshError::CryptoError(format!(
+                        "MLDSA87: public blob content len {} unexpected", expected.len()
+                    )));
+                }
+                let derived_inner: Vec<u8> = {
+                    let mut inner = Vec::new();
+                    let pk = key.mldsa_public_key();
+                    inner.extend_from_slice(&pk);
+                    let point = key.ecdsa_public_point();
+                    inner.extend_from_slice(&(point.len() as u32).to_be_bytes());
+                    inner.extend_from_slice(&point);
+                    inner
+                };
+                if derived_inner != expected {
+                    return Err(SshError::CryptoError(
+                        "MLDSA87: derived public key does not match stored public key".into(),
+                    ));
+                }
+
+                Ok(PrivateKey::Composite(key))
+            }
             "ssh-ed25519" => {
                 // OpenSSH Ed25519 private key blob format:
                 // uint32 checkint1, uint32 checkint2,
@@ -712,6 +818,7 @@ impl PrivateKey {
             PrivateKey::Rsa(_) => KeyType::Rsa,
             PrivateKey::Ecdsa(curve, _) => KeyType::Ecdsa(curve.clone()),
             PrivateKey::Ed25519(_) => KeyType::Ed25519,
+            PrivateKey::Composite(_) => KeyType::Composite,
         }
     }
 
@@ -726,6 +833,7 @@ impl PrivateKey {
                 EcdsaCurve::Nistp384 => "ecdsa-sha2-nistp384",
                 EcdsaCurve::Nistp521 => "ecdsa-sha2-nistp521",
             }],
+            PrivateKey::Composite(_) => vec!["ssh-mldsa87-p384"],
         }
     }
 
@@ -794,6 +902,10 @@ impl PrivateKey {
                 put_string(&mut buf, curve_name.as_bytes());
                 put_string(&mut buf, &pubkey_bytes);
             }
+            PrivateKey::Composite(key) => {
+                buf.extend_from_slice(&key.ssh_public_key_blob());
+                return Ok(buf.to_vec());
+            }
         }
 
         Ok(buf.to_vec())
@@ -805,6 +917,11 @@ impl PrivateKey {
         match self {
             PrivateKey::Rsa(key) => RsaSignatureEncoder::encode_sha256(key, data),
             PrivateKey::Ed25519(key) => Ed25519SignatureEncoder::encode(key, data),
+            PrivateKey::Composite(key) => {
+                use crate::auth::signature::SshSignature;
+                let sig_blob = crate::auth::composite::sign(key, data)?;
+                return Ok(SshSignature::new("ssh-mldsa87-p384", sig_blob));
+            }
             PrivateKey::Ecdsa(curve, scalar) => match curve {
                 EcdsaCurve::Nistp256 => {
                     let secret = p256::SecretKey::from_slice(scalar)
@@ -910,6 +1027,14 @@ impl PrivateKey {
                     key_type: KeyType::Ecdsa(curve.clone()),
                     blob,
                     algorithm: algo.to_string(),
+                })
+            }
+            PrivateKey::Composite(key) => {
+                // Legacy 1-byte lengths can't encode this blob; return the wire blob
+                Ok(PublicKey {
+                    key_type: KeyType::Composite,
+                    blob: key.ssh_public_key_blob(),
+                    algorithm: "ssh-mldsa87-p384".to_string(),
                 })
             }
             PrivateKey::Ed25519(key) => {
