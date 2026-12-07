@@ -120,7 +120,7 @@ pub fn generate_client_kexinit_with_x509(
         default_kex.to_string()
     };
     let kex_algorithms = &kex_list;
-    let host_key_algorithms = "ssh-rsa,ssh-dss,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,ssh-ed25519,rsa-sha2-512,rsa-sha2-256";
+    let host_key_algorithms = "ssh-rsa,ssh-dss,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,ssh-ed25519,ssh-mldsa87-p384,rsa-sha2-512,rsa-sha2-256";
 
     let host_key_list = if enable_x509 {
         format!("x509v3-ssh-rsa,{}", host_key_algorithms)

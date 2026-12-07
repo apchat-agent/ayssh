@@ -371,7 +371,6 @@ mod tests {
 
 #[cfg(test)]
 mod openssh_key_test {
-    use super::*;
     use base64::Engine;
 
     fn find_ssh_keygen() -> Option<std::path::PathBuf> {

@@ -75,6 +75,7 @@ impl AlgorithmProposal {
             "ecdsa-sha2-nistp384".to_string(),
             "ecdsa-sha2-nistp521".to_string(),
             "ssh-rsa".to_string(),
+            "ssh-mldsa87-p384".to_string(),
         ]
     }
 
@@ -422,6 +423,8 @@ pub enum HostKeyAlgorithm {
     EcdsaNistp384,
     /// ecdsa-sha2-nistp521
     EcdsaNistp521,
+    /// ssh-mldsa87-p384
+    MlDsa87P384,
 }
 
 impl HostKeyAlgorithm {
@@ -433,6 +436,7 @@ impl HostKeyAlgorithm {
             HostKeyAlgorithm::EcdsaNistp256 => "ecdsa-sha2-nistp256",
             HostKeyAlgorithm::EcdsaNistp384 => "ecdsa-sha2-nistp384",
             HostKeyAlgorithm::EcdsaNistp521 => "ecdsa-sha2-nistp521",
+            HostKeyAlgorithm::MlDsa87P384 => "ssh-mldsa87-p384",
         }
     }
 }
