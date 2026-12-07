@@ -426,3 +426,120 @@ mod openssh_key_test {
             "public blob must match ssh-keygen .pub output");
     }
 }
+
+#[cfg(test)]
+mod sign_verify_tests {
+    use super::*;
+    use base64::Engine;
+
+    const EXAMPLE_PUB_FILE: &str = "tests/data/example-p384.pub";
+    const EXAMPLE_SEED: [u8; 32] = [
+        0x68, 0x92, 0xe5, 0xd6, 0x80, 0x2b, 0x31, 0xb0,
+        0xf8, 0xe2, 0xf1, 0xff, 0x55, 0x41, 0x84, 0xaa,
+        0x0f, 0x2c, 0x54, 0x68, 0x8d, 0xa7, 0x59, 0x6c,
+        0x12, 0xc5, 0x55, 0x61, 0x7e, 0x7c, 0x8e, 0x54,
+    ];
+    const EXAMPLE_SCALAR: [u8; 48] = [
+        0x95, 0x37, 0x4a, 0x69, 0xaa, 0xd6, 0x21, 0xa5,
+        0x35, 0x34, 0xd7, 0x11, 0xfc, 0x4c, 0x39, 0x4b,
+        0xa4, 0x30, 0x35, 0x29, 0x98, 0x20, 0x91, 0xbf,
+        0xd2, 0x1a, 0xc4, 0x6a, 0x48, 0x92, 0xa2, 0xe3,
+        0x4d, 0xa5, 0xe4, 0x37, 0x8a, 0x0c, 0x38, 0x51,
+        0xda, 0x64, 0x4e, 0x19, 0xbe, 0x64, 0xe6, 0xd2,
+    ];
+
+    fn example_blob() -> Vec<u8> {
+        let content = std::fs::read_to_string(EXAMPLE_PUB_FILE).unwrap();
+        let parts: Vec<&str> = content.split_whitespace().collect();
+        base64::engine::general_purpose::STANDARD.decode(parts[1]).unwrap()
+    }
+
+    fn fixture_pub_blob() -> Vec<u8> {
+        let pub_content = std::fs::read_to_string("tests/data/guard-key.pub").unwrap();
+        let parts: Vec<&str> = pub_content.split_whitespace().collect();
+        base64::engine::general_purpose::STANDARD.decode(parts[1]).unwrap()
+    }
+
+    fn fixture_msg() -> Vec<u8> {
+        let content = std::fs::read_to_string("tests/data/guard-msg.hex").unwrap();
+        hex_decode(content.trim())
+    }
+
+    fn fixture_sig() -> Vec<u8> {
+        let content = std::fs::read_to_string("tests/data/guard-sig.hex").unwrap();
+        let sig_str = hex_decode(content.trim());
+        // Parse string(algo) || string(data)
+        let mut cursor = BytesMut::from(&sig_str[..]);
+        let algo = {
+            let len = cursor.get_u32() as usize;
+            cursor.split_to(len).to_vec()
+        };
+        assert_eq!(String::from_utf8(algo).unwrap(), "ssh-mldsa87-p384");
+        let len = cursor.get_u32() as usize;
+        cursor.split_to(len).to_vec()
+    }
+
+    fn hex_decode(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Round trip: appendix example key signs, verify passes
+    #[test]
+    fn test_roundtrip_example_key() {
+        let key = CompositeKey::new(EXAMPLE_SEED, EXAMPLE_SCALAR);
+        let msg = b"roundtrip message";
+        let sig_blob = sign(&key, msg).unwrap();
+        let blob = example_blob();
+        verify(&blob, msg, &sig_blob).expect("roundtrip verify failed");
+    }
+
+    #[test]
+    fn test_flip_mldsa_byte_fails() {
+        let key = CompositeKey::new(EXAMPLE_SEED, EXAMPLE_SCALAR);
+        let msg = b"flip mldsa";
+        let mut sig_blob = sign(&key, msg).unwrap();
+        sig_blob[0] ^= 0x01;
+        let blob = example_blob();
+        let err = verify(&blob, msg, &sig_blob).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ML-DSA"), "expected ML-DSA half to fail: {}", msg);
+    }
+
+    #[test]
+    fn test_flip_r_or_s_byte_fails() {
+        let key = CompositeKey::new(EXAMPLE_SEED, EXAMPLE_SCALAR);
+        let msg = b"flip r/s";
+        let mut sig_blob = sign(&key, msg).unwrap();
+        let r_offset = MLDSA87_SIG_LEN;
+        let r_len = u32::from_be_bytes([sig_blob[r_offset], sig_blob[r_offset+1], sig_blob[r_offset+2], sig_blob[r_offset+3]]) as usize;
+        // flip a byte inside r's data
+        sig_blob[r_offset + 4 + 1] ^= 0x01;
+        let blob = example_blob();
+        let err = verify(&blob, msg, &sig_blob).unwrap_err();
+        assert!(err.to_string().contains("ECDSA"), "r flip must fail ECDSA: {}", err);
+
+        // flip a byte inside s's data
+        let mut sig_blob2 = sign(&key, msg).unwrap();
+        let s_offset = r_offset + 4 + r_len;
+        let _s_len = u32::from_be_bytes([sig_blob2[s_offset], sig_blob2[s_offset+1], sig_blob2[s_offset+2], sig_blob2[s_offset+3]]) as usize;
+        sig_blob2[s_offset + 4 + 1] ^= 0x01;
+        let err2 = verify(&blob, msg, &sig_blob2).unwrap_err();
+        assert!(err2.to_string().contains("ECDSA"), "s flip must fail ECDSA: {}", err2);
+    }
+
+    /// Step 4 guard: an OpenSSH-made signature verifies with label ctx, and
+    /// fails with empty ML-DSA context.
+    #[test]
+    fn test_openssh_made_signature_verifies_and_guard_fails() {
+        let pub_blob = fixture_pub_blob();
+        let msg = fixture_msg();
+        let sig_blob = fixture_sig();
+        verify(&pub_blob, &msg, &sig_blob).expect("OpenSSH-made signature must verify");
+        let err = verify_with_empty_ml_dsa_ctx(&pub_blob, &msg, &sig_blob).unwrap_err();
+        assert!(err.to_string().contains("ML-DSA"),
+            "empty ML-DSA ctx must fail: {}", err);
+    }
+}
