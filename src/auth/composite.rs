@@ -368,3 +368,61 @@ mod tests {
         assert_eq!(&m[66..], &hash[..]);
     }
 }
+
+#[cfg(test)]
+mod openssh_key_test {
+    use super::*;
+    use base64::Engine;
+
+    fn find_ssh_keygen() -> Option<std::path::PathBuf> {
+        if let Ok(p) = std::env::var("AYSSH_SSH_KEYGEN") {
+            let p = std::path::PathBuf::from(p);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        // Fallback to PATH
+        if let Ok(output) = std::process::Command::new("which").arg("ssh-keygen").output() {
+            if output.status.success() {
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !path.is_empty() {
+                    return Some(std::path::PathBuf::from(path));
+                }
+            }
+        }
+        None
+    }
+
+    /// Step 3: a key made by OpenSSH ssh-keygen loads, and its public half
+    /// equals the .pub file's blob.
+    #[test]
+    fn test_openssh_keygen_mldsa87_p384_loads() {
+        let Some(keygen) = find_ssh_keygen() else {
+            eprintln!("SKIPPED: ssh-keygen not found");
+            return;
+        };
+        let tmpdir = tempfile::TempDir::new().unwrap();
+        let key_path = tmpdir.path().join("mldsa87_key");
+        let status = std::process::Command::new(keygen)
+            .args(["-t", "mldsa87-p384", "-f"])
+            .arg(&key_path)
+            .args(["-N", "", "-q"])
+            .status()
+            .expect("ssh-keygen spawn failed");
+        if !status.success() {
+            eprintln!("SKIPPED: ssh-keygen mldsa87-p384 unsupported");
+            return;
+        }
+        let pub_content = std::fs::read_to_string(format!("{}.pub", key_path.display())).unwrap();
+        let parts: Vec<&str> = pub_content.split_whitespace().collect();
+        assert_eq!(parts[0], "ssh-mldsa87-p384", "expected mldsa87-p384 public key");
+        let expected_blob = base64::engine::general_purpose::STANDARD.decode(parts[1]).unwrap();
+
+        let pem = std::fs::read_to_string(&key_path).unwrap();
+        let key = crate::auth::key::PrivateKey::parse_pem(&pem).unwrap();
+        assert_eq!(key.key_type(), crate::auth::key::KeyType::Composite);
+        let our_blob = key.ssh_public_key_blob().unwrap();
+        assert_eq!(our_blob, expected_blob,
+            "public blob must match ssh-keygen .pub output");
+    }
+}
