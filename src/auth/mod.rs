@@ -5,6 +5,7 @@
 //! - Public key authentication
 //! - Authentication state machine
 
+pub mod composite;
 pub mod key;
 pub mod keyboard;
 pub mod methods;

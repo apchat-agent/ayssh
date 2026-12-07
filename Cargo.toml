@@ -83,6 +83,8 @@ ed25519-dalek = { version = "2.1", features = ["std"] }
 k256 = "0.13"
 p256 = "0.13"
 p384 = "0.13"
+ml-dsa = "0.1.1"
+hybrid-array = "0.4"
 p521 = "0.13"
 
 # RSA cryptography
