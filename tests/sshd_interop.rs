@@ -2023,6 +2023,30 @@ fn test_ssh_connection_builder_against_real_sshd() {
     });
 }
 
+/// SshConnection::builder() with no key and no password against real sshd:
+/// the handshake with OpenSSH completes, then connect() fails with the
+/// "No authentication credentials" error instead of a transport error.
+#[test]
+fn test_ssh_connection_no_credentials_against_real_sshd() {
+    skip_if_no_sshd!();
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+    let sshd = SshdInstance::start().expect("Failed to start sshd");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let result = ayssh::SshConnection::builder("127.0.0.1", sshd.port)
+            .username("user")
+            .connect()
+            .await;
+        let err = result.err().expect("connect() without credentials must fail").to_string();
+        assert!(err.contains("No authentication credentials"), "got: {}", err);
+    });
+}
+
 // =============================================================================
 // ssh-mldsa87-p384 interop tests
 // =============================================================================
