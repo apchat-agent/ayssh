@@ -365,3 +365,38 @@ mod openssh_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod openssh_fixture_tests {
+    use super::*;
+
+    // Fixture made by OpenSSH 10.6 `ssh-keygen -Y sign -n file` over the 6 bytes "hello\n" with a
+    // fresh ssh-keygen mldsa44-ed25519 key: pub = key blob, msg = the SSHSIG signed data
+    // ("SSHSIG" || ns || reserved || "sha512" || SHA-512(file)), sig = the signature blob
+    // string(algo) || string(data). An outside positive control: ayssh did not make it.
+    fn hex_file(path: &str) -> Vec<u8> {
+        let s = std::fs::read_to_string(path).unwrap();
+        let s = s.trim();
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn sig_data(sig_blob: &[u8]) -> Vec<u8> {
+        let mut cur = BytesMut::from(sig_blob);
+        let alen = cur.get_u32() as usize;
+        assert_eq!(&cur.split_to(alen)[..], b"ssh-mldsa44-ed25519");
+        let dlen = cur.get_u32() as usize;
+        cur.split_to(dlen).to_vec()
+    }
+
+    #[test]
+    fn test_openssh_made_sshsig_verifies_and_guards_fail() {
+        let pub_blob = hex_file("tests/data/mldsa44-sshsig-pub.hex");
+        let msg = hex_file("tests/data/mldsa44-sshsig-msg.hex");
+        let sig = sig_data(&hex_file("tests/data/mldsa44-sshsig-sig.hex"));
+        verify(&pub_blob, &msg, &sig).expect("OpenSSH-made mldsa44-ed25519 signature must verify");
+        assert!(verify_with_empty_ml_dsa_ctx(&pub_blob, &msg, &sig).is_err(), "empty ML-DSA ctx must fail");
+        let mut other = msg.clone();
+        *other.last_mut().unwrap() ^= 0x01;
+        assert!(verify(&pub_blob, &other, &sig).is_err(), "changed message must fail");
+    }
+}

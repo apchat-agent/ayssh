@@ -82,6 +82,42 @@ pub fn kdf(
     desired_length: usize,
     hash_algo: HashAlgorithm,
 ) -> Vec<u8> {
+    kdf_impl(shared_secret, session_id, counter, desired_length, hash_algo, false)
+}
+
+/// Same as [`kdf`], but K enters every hash as an SSH `string` instead of an `mpint`.
+/// The hybrid PQ key exchanges (mlkem768x25519-sha256, mlkem768nistp256-sha256,
+/// sntrup761x25519-sha512) define K as a string: an mpint would add a 0x00 byte whenever
+/// the top bit of K is set, so the two sides would derive different keys about half the time.
+pub fn kdf_string_k(
+    shared_secret: &[u8],
+    session_id: &[u8],
+    counter: u32,
+    desired_length: usize,
+    hash_algo: HashAlgorithm,
+) -> Vec<u8> {
+    kdf_impl(shared_secret, session_id, counter, desired_length, hash_algo, true)
+}
+
+fn encode_k(shared_secret: &[u8], k_as_string: bool) -> Vec<u8> {
+    if k_as_string {
+        let mut v = Vec::with_capacity(4 + shared_secret.len());
+        v.extend_from_slice(&(shared_secret.len() as u32).to_be_bytes());
+        v.extend_from_slice(shared_secret);
+        v
+    } else {
+        crate::crypto::dh::Mpint::encode_length_prefixed(&num_bigint::BigUint::from_bytes_be(shared_secret))
+    }
+}
+
+fn kdf_impl(
+    shared_secret: &[u8],
+    session_id: &[u8],
+    counter: u32,
+    desired_length: usize,
+    hash_algo: HashAlgorithm,
+    k_as_string: bool,
+) -> Vec<u8> {
     if desired_length == 0 {
         return Vec::new();
     }
@@ -105,9 +141,7 @@ pub fn kdf(
                 // key = K1 || K2 || K3 || ...
 
                 let mut hasher = Sha1::new();
-                let k_mpint = crate::crypto::dh::Mpint::encode_length_prefixed(
-                    &num_bigint::BigUint::from_bytes_be(shared_secret),
-                );
+                let k_mpint = encode_k(shared_secret, k_as_string);
                 hasher.update(&k_mpint); // K
                 hasher.update(session_id); // H
 
@@ -127,9 +161,7 @@ pub fn kdf(
                     _ => &SHA256,
                 };
                 let mut hasher = digest::Context::new(algorithm);
-                let k_mpint = crate::crypto::dh::Mpint::encode_length_prefixed(
-                    &num_bigint::BigUint::from_bytes_be(shared_secret),
-                );
+                let k_mpint = encode_k(shared_secret, k_as_string);
                 hasher.update(&k_mpint); // K
                 hasher.update(session_id); // H
 
@@ -324,5 +356,27 @@ mod tests {
 
         // Should not be all zeros
         assert!(!result.iter().all(|&b| b == 0));
+    }
+
+    /// Hybrid PQ kex (K = string): K1 = SHA-256(string(K) || H || X || session_id), computed by hand.
+    /// With the top bit of K set an mpint adds a 0x00 byte, so kdf (mpint) must differ from kdf_string_k.
+    #[test]
+    fn test_kdf_string_k_matches_hand_computed_and_differs_from_mpint() {
+        use sha2::{Digest, Sha256};
+        let k = [0xffu8; 32];
+        let h = [0x11u8; 32];
+        let mut hasher = Sha256::new();
+        hasher.update(32u32.to_be_bytes());
+        hasher.update(k);
+        hasher.update(h);
+        hasher.update([b'A']);
+        hasher.update(h);
+        let expected = hasher.finalize().to_vec();
+        assert_eq!(kdf_string_k(&k, &h, b'A' as u32, 32, HashAlgorithm::Sha256), expected);
+        assert_ne!(kdf(&k, &h, b'A' as u32, 32, HashAlgorithm::Sha256), expected);
+        // Top bit clear, first byte nonzero: both encodings are the same bytes.
+        let k2 = [0x7fu8; 32];
+        assert_eq!(kdf(&k2, &h, b'A' as u32, 48, HashAlgorithm::Sha256),
+                   kdf_string_k(&k2, &h, b'A' as u32, 48, HashAlgorithm::Sha256));
     }
 }

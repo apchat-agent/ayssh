@@ -850,12 +850,15 @@ impl KexContext {
                 _ => kdf::HashAlgorithm::Sha256,
             };
             
-            let enc_key_c2s = kdf::kdf(shared_secret, hash, b'C' as u32, enc_key_len, hash_algo);
-            let enc_key_s2c = kdf::kdf(shared_secret, hash, b'D' as u32, enc_key_len, hash_algo);
-            let mac_key_c2s = kdf::kdf(shared_secret, hash, b'E' as u32, mac_key_len, hash_algo);
-            let mac_key_s2c = kdf::kdf(shared_secret, hash, b'F' as u32, mac_key_len, hash_algo);
-            let client_iv = kdf::kdf(shared_secret, hash, b'A' as u32, iv_len, hash_algo);
-            let server_iv = kdf::kdf(shared_secret, hash, b'B' as u32, iv_len, hash_algo);
+            // Hybrid PQ kex: K is an SSH string, not an mpint (same rule as the exchange hash above).
+            let kdf_fn: fn(&[u8], &[u8], u32, usize, kdf::HashAlgorithm) -> Vec<u8> =
+                if self.algorithm.is_hybrid() { kdf::kdf_string_k } else { kdf::kdf };
+            let enc_key_c2s = kdf_fn(shared_secret, hash, b'C' as u32, enc_key_len, hash_algo);
+            let enc_key_s2c = kdf_fn(shared_secret, hash, b'D' as u32, enc_key_len, hash_algo);
+            let mac_key_c2s = kdf_fn(shared_secret, hash, b'E' as u32, mac_key_len, hash_algo);
+            let mac_key_s2c = kdf_fn(shared_secret, hash, b'F' as u32, mac_key_len, hash_algo);
+            let client_iv = kdf_fn(shared_secret, hash, b'A' as u32, iv_len, hash_algo);
+            let server_iv = kdf_fn(shared_secret, hash, b'B' as u32, iv_len, hash_algo);
             
             Ok(SessionKeys {
                 enc_key_c2s,

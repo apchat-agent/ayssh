@@ -2478,7 +2478,8 @@ fn start_pq_only_sshd(kex: &str) -> Result<PqSshd, String> {
 /// connects, asserts the negotiated kex name, authenticates with the test
 /// ed25519 key and runs `echo INTEROP-OK`.
 fn with_pq_sshd(kex: &str, f: impl FnOnce() -> Result<(), String>) {
-    let _ = ayssh::init_logging();
+    // No ayssh::init_logging() here: it panics when an earlier test in this binary already
+    // installed the global tracing subscriber, which failed every PQ test after the first.
     skip_if_no_sshd!();
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     if !pq_kex_supported(kex) {
