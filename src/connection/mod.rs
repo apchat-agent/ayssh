@@ -383,12 +383,29 @@ mod tests {
 
     #[tokio::test]
     async fn test_connect_no_credentials() {
-        let result = SshConnection::builder("127.0.0.1", 22)
+        // Throwaway in-process server with a freshly generated host key, so the test never
+        // depends on whatever sshd (if any) is listening on the machine's port 22.
+        use crate::server::test_server::*;
+        use crate::server::host_key::HostKeyPair;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let host_key = HostKeyPair::generate_ed25519();
+            let filter = AlgorithmFilter::default();
+            let (stream, _) = listener.accept().await.unwrap();
+            // The client gives up at auth and hangs up, so this ends in an error.
+            let _ = server_handshake(stream, &host_key, &filter).await;
+        });
+
+        let result = SshConnection::builder("127.0.0.1", port)
             .username("user")
             .connect()
             .await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("No authentication credentials"));
+        tokio::time::timeout(Duration::from_secs(10), server).await
+            .expect("test server did not finish").unwrap();
     }
 
     #[tokio::test]
