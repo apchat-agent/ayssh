@@ -2135,6 +2135,9 @@ fn with_mldsa87_sshd(f: impl FnOnce() -> Result<(), String>) {
     skip_if_no_sshd!();
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     if !mldsa87_supported() {
+        if std::env::var("AYSSH_REQUIRE_PQ_INTEROP").map(|v| v == "1").unwrap_or(false) {
+            panic!("ssh-mldsa87-p384 missing from sshd (AYSSH_REQUIRE_PQ_INTEROP=1)");
+        }
         eprintln!("SKIPPED: ssh-mldsa87-p384 not supported by sshd");
         return;
     }
@@ -2619,4 +2622,311 @@ fn test_unsupported_kex_fails_cleanly_against_real_sshd() {
         "error should mention kex/negotiation: {}",
         msg
     );
+}
+
+// ================================================================================
+// mldsa44-ed25519 interop (host key + user key + negative)
+// ================================================================================
+
+/// Check whether ssh-keygen/ssh support ssh-mldsa44-ed25519
+fn mldsa44_supported() -> bool {
+    let Some(ssh) = find_ssh_binary() else { return false; };
+    let output = Command::new(ssh).args(["-Q", "key"]).output();
+    match output {
+        Ok(o) if o.status.success() => {
+            let s = String::from_utf8_lossy(&o.stdout);
+            s.lines().any(|l| l.trim() == "ssh-mldsa44-ed25519")
+        }
+        _ => false,
+    }
+}
+
+/// Result of a started mldsa44 sshd.
+struct MlDsa44Sshd {
+    child: Child,
+    port: u16,
+    _tmpdir: tempfile::TempDir,
+}
+
+impl Drop for MlDsa44Sshd {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Start an sshd whose ONLY host key is an ssh-mldsa44-ed25519 key.
+fn start_mldsa44_sshd(authorized_keys_pub: Option<&std::path::Path>) -> Result<MlDsa44Sshd, String> {
+    let sshd_path = find_sshd().ok_or("sshd not found")?;
+    let keygen = find_ssh_keygen().ok_or("ssh-keygen not found")?;
+    let tmpdir = tempfile::TempDir::new().map_err(|e| format!("tmpdir: {}", e))?;
+    let tmppath = tmpdir.path();
+
+    let host_key_path = tmppath.join("host_key");
+    let status = Command::new(&keygen)
+        .args(["-t", "mldsa44-ed25519", "-f"])
+        .arg(&host_key_path)
+        .args(["-C", "test-key", "-N", "", "-q"])
+        .status()
+        .map_err(|e| format!("ssh-keygen: {}", e))?;
+    if !status.success() {
+        return Err("ssh-keygen mldsa44-ed25519 host key generation failed".to_string());
+    }
+
+    let auth_keys_path = tmppath.join("authorized_keys");
+    match authorized_keys_pub {
+        Some(pub_path) => {
+            let pub_content = std::fs::read_to_string(pub_path)
+                .map_err(|e| format!("read authorized key: {}", e))?;
+            std::fs::write(&auth_keys_path, pub_content.trim().to_owned() + "\n")
+                .map_err(|e| format!("write authorized_keys: {}", e))?;
+        }
+        None => {
+            std::fs::write(&auth_keys_path, "")
+                .map_err(|e| format!("write authorized_keys: {}", e))?;
+        }
+    }
+
+    let port = find_pq_free_port();
+    let config_path = tmppath.join("sshd_config");
+    let pid_path = tmppath.join("sshd.pid");
+    std::fs::write(
+        &config_path,
+        format!(
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {host_key}\nHostKeyAlgorithms ssh-mldsa44-ed25519\nPubkeyAcceptedAlgorithms ssh-mldsa44-ed25519,ssh-ed25519\nAuthorizedKeysFile {auth_keys}\nPubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nStrictModes no\nPidFile {pid}\nLogLevel ERROR\n",
+            port = port,
+            host_key = host_key_path.display(),
+            auth_keys = auth_keys_path.display(),
+            pid = pid_path.display(),
+        ),
+    )
+    .map_err(|e| format!("write config: {}", e))?;
+
+    let child = Command::new(&sshd_path)
+        .args(["-D", "-e", "-f"])
+        .arg(&config_path)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn sshd: {}", e))?;
+
+    let start = std::time::Instant::now();
+    loop {
+        if start.elapsed() > Duration::from_secs(5) {
+            return Err("sshd didn't start within 5 seconds".to_string());
+        }
+        if std::net::TcpStream::connect(format!("127.0.0.1:{}", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    Ok(MlDsa44Sshd {
+        child,
+        port,
+        _tmpdir: tmpdir,
+    })
+}
+
+fn with_mldsa44_sshd(f: impl FnOnce() -> Result<(), String>) {
+    skip_if_no_sshd!();
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    if !mldsa44_supported() {
+        if std::env::var("AYSSH_REQUIRE_PQ_INTEROP").map(|v| v == "1").unwrap_or(false) {
+            panic!("ssh-mldsa44-ed25519 missing from sshd (AYSSH_REQUIRE_PQ_INTEROP=1)");
+        }
+        eprintln!("SKIPPED: ssh-mldsa44-ed25519 not supported by sshd");
+        return;
+    }
+    let result = f();
+    if let Err(msg) = result {
+        panic!("mldsa44 interop failed: {}", msg);
+    }
+}
+
+/// ayssh client connects to an sshd whose ONLY host key is ssh-mldsa44-ed25519
+#[test]
+fn test_mldsa44_host_key_verified_against_real_sshd() {
+    with_mldsa44_sshd(|| {
+        let sshd = start_mldsa44_sshd(None)?;
+        eprintln!("[mldsa44] sshd running on port {}", sshd.port);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", sshd.port))
+                .await
+                .expect("Failed to connect to sshd");
+            let mut transport = ayssh::transport::Transport::new(stream);
+            let verifier = ayssh::host_key_verify::AcceptAll;
+            transport
+                .handshake_with_verifier(&verifier)
+                .await
+                .expect("Handshake with mldsa44 host key must succeed");
+            assert!(transport.session_id().is_some());
+        });
+        eprintln!("[mldsa44] Host key verified, handshake OK");
+        Ok(())
+    });
+}
+
+/// ayssh client authenticates with an ssh-mldsa44-ed25519 user key made by
+/// OpenSSH ssh-keygen and runs `echo INTEROP-OK`.
+#[test]
+fn test_mldsa44_auth_and_exec_against_real_sshd() {
+    with_mldsa44_sshd(|| {
+        let staging = tempfile::TempDir::new().map_err(|e| format!("tmpdir: {}", e))?;
+        let keygen = find_ssh_keygen().unwrap();
+        let user_key_path = staging.path().join("user_key");
+        let status = Command::new(&keygen)
+            .args(["-t", "mldsa44-ed25519", "-f"])
+            .arg(&user_key_path)
+            .args(["-N", "", "-q"])
+            .status()
+            .map_err(|e| format!("ssh-keygen: {}", e))?;
+        if !status.success() {
+            return Err("user key generation failed".to_string());
+        }
+        let user_pub = format!("{}.pub", user_key_path.display());
+
+        let sshd = start_mldsa44_sshd(Some(std::path::Path::new(&user_pub)))?;
+        eprintln!("[mldsa44] sshd running on port {}", sshd.port);
+
+        let current_user = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_else(|_| "test".to_string());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", sshd.port))
+                .await
+                .expect("Failed to connect to sshd");
+            let mut transport = ayssh::transport::Transport::new(stream);
+            transport.handshake().await.unwrap();
+            transport.send_service_request("ssh-userauth").await.unwrap();
+            transport.recv_service_accept().await.unwrap();
+
+            let key_data = std::fs::read(&user_key_path).unwrap();
+            let mut auth = ayssh::auth::Authenticator::new(&mut transport, current_user)
+                .with_private_key(key_data);
+            auth.available_methods.insert("publickey".to_string());
+            let auth_result = auth.authenticate().await.unwrap();
+            assert!(
+                matches!(auth_result, ayssh::auth::AuthenticationResult::Success),
+                "mldsa44 pubkey auth should succeed, got {:?}",
+                auth_result
+            );
+            eprintln!("[mldsa44] Auth OK");
+
+            let session = ayssh::session::Session::open(&mut transport).await?;
+            let ch = session.remote_channel_id();
+
+            let mut req = bytes::BytesMut::new();
+            req.put_u8(98);
+            req.put_u32(ch);
+            let req_type = b"exec";
+            req.put_u32(req_type.len() as u32);
+            req.put_slice(req_type);
+            req.put_u8(1);
+            let command = b"echo INTEROP-OK";
+            req.put_u32(command.len() as u32);
+            req.put_slice(command);
+            transport.send_message(&req).await?;
+
+            let mut output = String::new();
+            for _ in 0..20 {
+                let msg = transport.recv_message().await?;
+                if msg.is_empty() { continue; }
+                if msg[0] == 94 {
+                    let data_len = u32::from_be_bytes([msg[5], msg[6], msg[7], msg[8]]) as usize;
+                    let text = std::str::from_utf8(&msg[9..9 + data_len]).unwrap_or("");
+                    output.push_str(text);
+                }
+                if output.contains("INTEROP-OK") {
+                    break;
+                }
+            }
+            eprintln!("[mldsa44] Output: {:?}", output.trim());
+            assert!(output.contains("INTEROP-OK"), "Expected INTEROP-OK in output, got {:?}", output);
+            Ok::<(), ayssh::error::SshError>(())
+        })
+        .map_err(|e| format!("session: {}", e))?;
+
+        eprintln!("[mldsa44] exec INTEROP-OK");
+        Ok(())
+    });
+}
+
+/// negative — authorized_keys holds a different mldsa44 key; auth must fail.
+#[test]
+fn test_mldsa44_negative_auth_against_real_sshd() {
+    with_mldsa44_sshd(|| {
+        let staging_auth = tempfile::TempDir::new().map_err(|e| format!("tmpdir: {}", e))?;
+        let keygen = find_ssh_keygen().unwrap();
+        let authorized_key = staging_auth.path().join("authorized_key");
+        let status = Command::new(&keygen)
+            .args(["-t", "mldsa44-ed25519", "-f"])
+            .arg(&authorized_key)
+            .args(["-N", "", "-q"])
+            .status()
+            .map_err(|e| format!("ssh-keygen: {}", e))?;
+        if !status.success() {
+            return Err("authorized key generation failed".to_string());
+        }
+        let authorized_pub = format!("{}.pub", authorized_key.display());
+
+        let staging_client = tempfile::TempDir::new().map_err(|e| format!("tmpdir: {}", e))?;
+        let client_key = staging_client.path().join("client_key");
+        let status = Command::new(&keygen)
+            .args(["-t", "mldsa44-ed25519", "-f"])
+            .arg(&client_key)
+            .args(["-N", "", "-q"])
+            .status()
+            .map_err(|e| format!("ssh-keygen: {}", e))?;
+        if !status.success() {
+            return Err("client key generation failed".to_string());
+        }
+
+        let sshd = start_mldsa44_sshd(Some(std::path::Path::new(&authorized_pub)))?;
+        eprintln!("[mldsa44] negative: sshd running on port {}", sshd.port);
+
+        let current_user = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_else(|_| "test".to_string());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", sshd.port))
+                .await
+                .expect("Failed to connect to sshd");
+            let mut transport = ayssh::transport::Transport::new(stream);
+            transport.handshake().await.unwrap();
+            transport.send_service_request("ssh-userauth").await.unwrap();
+            transport.recv_service_accept().await.unwrap();
+
+            let key_data = std::fs::read(&client_key).unwrap();
+            let mut auth = ayssh::auth::Authenticator::new(&mut transport, current_user)
+                .with_private_key(key_data);
+            auth.available_methods.insert("publickey".to_string());
+            let auth_result = auth.authenticate().await.unwrap();
+            assert!(
+                !matches!(auth_result, ayssh::auth::AuthenticationResult::Success),
+                "unexpected success for unauthorized mldsa44 key: {:?}",
+                auth_result
+            );
+        });
+
+        eprintln!("[mldsa44] negative: auth rejected as expected");
+        Ok(())
+    });
 }

@@ -262,3 +262,106 @@ mod tests {
         assert_eq!(&blob[4..23], b"ssh-mldsa44-ed25519");
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    const FIXTURE_SEED: [u8; 32] = [
+        0x68, 0x92, 0xe5, 0xd6, 0x80, 0x2b, 0x31, 0xb0,
+        0xf8, 0xe2, 0xf1, 0xff, 0x55, 0x41, 0x84, 0xaa,
+        0x0f, 0x2c, 0x54, 0x68, 0x8d, 0xa7, 0x59, 0x6c,
+        0x12, 0xc5, 0x55, 0x61, 0x7e, 0x7c, 0x8e, 0x54,
+    ];
+    const FIXTURE_ED25519_SEED: [u8; 32] = [
+        0xca, 0xfe, 0xba, 0xbe, 0x01, 0x23, 0x45, 0x67,
+        0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98,
+        0x76, 0x54, 0x32, 0x10, 0x78, 0x56, 0x34, 0x12,
+        0x90, 0x87, 0x65, 0x43, 0x21, 0x03, 0x0f, 0x1e,
+    ];
+
+    #[test]
+    fn test_roundtrip_and_flip_guards() {
+        let key = Composite44Key::new(FIXTURE_SEED, FIXTURE_ED25519_SEED);
+        let blob = key.ssh_public_key_blob();
+        let msg = b"mldsa44 roundtrip";
+        let sig = sign(&key, msg).unwrap();
+        verify(&blob, msg, &sig).expect("roundtrip verify failed");
+
+        let mut bad = sig.clone();
+        bad[0] ^= 0x01;
+        let err = verify(&blob, msg, &bad).unwrap_err();
+        assert!(err.to_string().contains("ML-DSA"), "expected ML-DSA half fail: {}", err);
+
+        let mut bad2 = sig.clone();
+        bad2[MLDSA44_SIG_LEN + 4] ^= 0x01;
+        let err2 = verify(&blob, msg, &bad2).unwrap_err();
+        assert!(err2.to_string().contains("Ed25519"), "expected Ed25519 half fail: {}", err2);
+    }
+
+    #[test]
+    fn test_empty_ctx_guard_fails() {
+        let key = Composite44Key::new(FIXTURE_SEED, FIXTURE_ED25519_SEED);
+        let blob = key.ssh_public_key_blob();
+        let sig = sign(&key, b"guard").unwrap();
+        let err = verify_with_empty_ml_dsa_ctx(&blob, b"guard", &sig);
+        assert!(err.is_err(), "empty ML-DSA ctx must fail");
+    }
+}
+
+#[cfg(test)]
+mod openssh_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    fn find_ssh_keygen() -> Option<std::path::PathBuf> {
+        if let Ok(p) = std::env::var("AYSSH_SSH_KEYGEN") {
+            let p = std::path::PathBuf::from(p);
+            if p.exists() { return Some(p); }
+        }
+        if let Ok(output) = std::process::Command::new("which").arg("ssh-keygen").output() {
+            if output.status.success() {
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !path.is_empty() { return Some(std::path::PathBuf::from(path)); }
+            }
+        }
+        None
+    }
+
+    /// OpenSSH ssh-keygen mldsa44-ed25519 loads; public blob matches the .pub;
+    /// the loaded key signs and verifies against that public blob.
+    #[test]
+    fn test_openssh_keygen_mldsa44_loads() {
+        let Some(keygen) = find_ssh_keygen() else {
+            eprintln!("SKIPPED: ssh-keygen not found");
+            return;
+        };
+        let tmpdir = tempfile::TempDir::new().unwrap();
+        let key_path = tmpdir.path().join("mldsa44_key");
+        let status = std::process::Command::new(&keygen)
+            .args(["-t", "mldsa44-ed25519", "-f"])
+            .arg(&key_path)
+            .args(["-C", "test-key", "-N", "", "-q"])
+            .status().map(|s| s.success()).unwrap_or(false);
+        if !status {
+            eprintln!("SKIPPED: ssh-keygen mldsa44-ed25519 unsupported");
+            return;
+        }
+        let pub_content = std::fs::read_to_string(format!("{}.pub", key_path.display())).unwrap();
+        let parts: Vec<&str> = pub_content.split_whitespace().collect();
+        assert_eq!(parts[0], "ssh-mldsa44-ed25519");
+        let expected_blob = base64::engine::general_purpose::STANDARD.decode(parts[1]).unwrap();
+
+        let pem = std::fs::read_to_string(&key_path).unwrap();
+        let key = crate::auth::key::PrivateKey::parse_pem(&pem).unwrap();
+        assert_eq!(key.key_type(), crate::auth::key::KeyType::Composite44);
+        let our_blob = key.ssh_public_key_blob().unwrap();
+        assert_eq!(our_blob, expected_blob, "public blob must match ssh-keygen .pub output");
+
+        if let crate::auth::key::PrivateKey::Composite44(k) = key {
+            let msg = b"mldsa44 key self-consistency";
+            let sig = crate::auth::composite44::sign(&k, msg).unwrap();
+            verify(&expected_blob, msg, &sig).expect("own sig must verify against keygen pub blob");
+        }
+    }
+}

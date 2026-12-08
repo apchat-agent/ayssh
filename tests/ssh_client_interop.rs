@@ -1356,6 +1356,9 @@ fn test_openssh_client_with_mldsa87_host_key() {
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let ssh_path = find_ssh().unwrap();
     if !mldsa87_supported(&ssh_path) {
+        if std::env::var("AYSSH_REQUIRE_PQ_INTEROP").map(|v| v == "1").unwrap_or(false) {
+            panic!("ssh-mldsa87-p384 not supported by ssh (AYSSH_REQUIRE_PQ_INTEROP=1)");
+        }
         eprintln!("SKIPPED: ssh-mldsa87-p384 not supported by ssh");
         return;
     }
@@ -1389,6 +1392,70 @@ fn test_openssh_client_with_mldsa87_host_key() {
             assert!(
                 stdout.contains("INTEROP_OK"),
                 "mldsa87 host key: expected INTEROP_OK, stdout={:?} stderr={:?}",
+                stdout, stderr
+            );
+        },
+    );
+}
+
+// =============================================================================
+// ssh-mldsa44-ed25519 server host key interop
+// =============================================================================
+
+/// Does this ssh binary advertise ssh-mldsa44-ed25519?
+fn mldsa44_supported(ssh_path: &Path) -> bool {
+    let output = Command::new(ssh_path).args(["-Q", "key"]).output();
+    match output {
+        Ok(o) if o.status.success() => {
+            let s = String::from_utf8_lossy(&o.stdout);
+            s.lines().any(|l| l.trim() == "ssh-mldsa44-ed25519")
+        }
+        _ => false,
+    }
+}
+
+/// OpenSSH client → our server with an ssh-mldsa44-ed25519 host key.
+#[test]
+fn test_openssh_client_with_mldsa44_host_key() {
+    skip_if_no_ssh!();
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let ssh_path = find_ssh().unwrap();
+    if !mldsa44_supported(&ssh_path) {
+        if std::env::var("AYSSH_REQUIRE_PQ_INTEROP").map(|v| v == "1").unwrap_or(false) {
+            panic!("ssh-mldsa44-ed25519 not supported by ssh (AYSSH_REQUIRE_PQ_INTEROP=1)");
+        }
+        eprintln!("SKIPPED: ssh-mldsa44-ed25519 not supported by ssh");
+        return;
+    }
+
+    let host_key = HostKeyPair::generate_mldsa44_ed25519();
+
+    run_server_test(
+        host_key,
+        AlgorithmFilter::default(),
+        move |port| {
+            let mut args = ssh_base_args(port);
+            args.extend([
+                "-o".into(), "PreferredAuthentications=publickey".to_string(),
+                "-o".into(), "HostKeyAlgorithms=ssh-mldsa44-ed25519".to_string(),
+                "-i".into(), "tests/keys/test_ed25519".into(),
+                "-l".into(), "testuser".into(),
+                "127.0.0.1".into(),
+                "cat".into(),
+            ]);
+
+            let output = Command::new(&ssh_path)
+                .args(&args)
+                .output()
+                .expect("Failed to run ssh");
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            eprintln!("[ssh_client] mldsa44 exit={}, stdout={:?}, stderr={:?}",
+                output.status.code().unwrap_or(-1), stdout.trim(), stderr.trim());
+            assert!(
+                stdout.contains("INTEROP_OK"),
+                "mldsa44 host key: expected INTEROP_OK, stdout={:?} stderr={:?}",
                 stdout, stderr
             );
         },
