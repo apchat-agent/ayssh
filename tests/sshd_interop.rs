@@ -2159,9 +2159,6 @@ fn with_mldsa87_sshd(f: impl FnOnce() -> Result<(), String>) {
     skip_if_no_sshd!();
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     if !mldsa87_supported() {
-        if std::env::var("AYSSH_REQUIRE_PQ_INTEROP").map(|v| v == "1").unwrap_or(false) {
-            panic!("ssh-mldsa87-p384 missing from sshd (AYSSH_REQUIRE_PQ_INTEROP=1)");
-        }
         eprintln!("SKIPPED: ssh-mldsa87-p384 not supported by sshd");
         return;
     }
@@ -2384,6 +2381,15 @@ fn test_mldsa87_negative_auth_against_real_sshd() {
 // ================================================================================
 
 /// Check whether the sshd's supported key exchange algorithms include `kex`.
+/// PQ kex methods in every OpenSSH release since 10.0 (mlkem768x25519 is its default):
+/// a missing one is a failure, not a skip. Newer methods (mlkem768nistp256) and the
+/// ML-DSA key types are not in a release yet, so those still skip with a SKIPPED line.
+const RELEASED_PQ_KEX: &[&str] = &[
+    "mlkem768x25519-sha256",
+    "sntrup761x25519-sha512",
+    "sntrup761x25519-sha512@openssh.com",
+];
+
 fn pq_kex_supported(kex: &str) -> bool {
     let Some(ssh) = find_ssh_binary() else { return false };
     let output = Command::new(ssh).args(["-Q", "kex"]).output();
@@ -2507,8 +2513,8 @@ fn with_pq_sshd(kex: &str, f: impl FnOnce() -> Result<(), String>) {
     skip_if_no_sshd!();
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     if !pq_kex_supported(kex) {
-        if std::env::var("AYSSH_REQUIRE_PQ_INTEROP").map(|v| v == "1").unwrap_or(false) {
-            panic!("kex {} missing from sshd (AYSSH_REQUIRE_PQ_INTEROP=1)", kex);
+        if RELEASED_PQ_KEX.contains(&kex) {
+            panic!("kex {} missing from sshd, but every OpenSSH since 10.0 has it", kex);
         }
         eprintln!("SKIPPED: {} not supported by sshd", kex);
         return;
@@ -2622,9 +2628,6 @@ fn test_unsupported_kex_fails_cleanly_against_real_sshd() {
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let kex = "diffie-hellman-group-exchange-sha1";
     if !pq_kex_supported(kex) {
-        if std::env::var("AYSSH_REQUIRE_PQ_INTEROP").map(|v| v == "1").unwrap_or(false) {
-            panic!("kex {} missing from sshd", kex);
-        }
         eprintln!("SKIPPED: {} not supported by sshd", kex);
         return;
     }
@@ -2756,9 +2759,6 @@ fn with_mldsa44_sshd(f: impl FnOnce() -> Result<(), String>) {
     skip_if_no_sshd!();
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     if !mldsa44_supported() {
-        if std::env::var("AYSSH_REQUIRE_PQ_INTEROP").map(|v| v == "1").unwrap_or(false) {
-            panic!("ssh-mldsa44-ed25519 missing from sshd (AYSSH_REQUIRE_PQ_INTEROP=1)");
-        }
         eprintln!("SKIPPED: ssh-mldsa44-ed25519 not supported by sshd");
         return;
     }

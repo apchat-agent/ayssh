@@ -13,11 +13,13 @@
 //! Negative runs (a user key that is not authorized, a wrong pinned host key) show that the
 //! positive runs passed because the credentials were checked, not skipped.
 //!
-//! Needs an OpenSSH with ML-DSA support (10.x). Point at it with AYSSH_SSHD, AYSSH_SSH and
-//! AYSSH_SSH_KEYGEN; without one the tests skip, unless AYSSH_REQUIRE_PQ_INTEROP=1:
+//! mlkem768x25519 is in every OpenSSH since 10.0, so a missing one fails the test. The
+//! ML-DSA key types are not in an OpenSSH release yet: without them the tests print
+//! SKIPPED and pass. To use a newer build, point AYSSH_SSHD, AYSSH_SSH and AYSSH_SSH_KEYGEN
+//! at it:
 //!
 //!   AYSSH_SSHD=$O/sbin/sshd AYSSH_SSH=$O/bin/ssh AYSSH_SSH_KEYGEN=$O/bin/ssh-keygen \
-//!   AYSSH_REQUIRE_PQ_INTEROP=1 cargo test --test e2e_pq_openssh -- --test-threads=1
+//!   cargo test --test e2e_pq_openssh
 
 use async_trait::async_trait;
 use ayssh::error::SshError;
@@ -34,13 +36,11 @@ fn tool(env: &str, default: &str) -> String {
     std::env::var(env).unwrap_or_else(|_| default.to_string())
 }
 
-/// True when the OpenSSH tools can run the PQ tests; otherwise skip, or panic when
-/// AYSSH_REQUIRE_PQ_INTEROP=1 so a CI run cannot pass by skipping.
+/// True when the OpenSSH tools can run the PQ tests. No OpenSSH at all skips, like the
+/// other interop tests; an OpenSSH without mlkem768x25519 fails (every release since 10.0
+/// has it); one without ML-DSA keys skips with a SKIPPED line.
 fn openssh_pq_available() -> bool {
     let missing = |what: String| {
-        if std::env::var("AYSSH_REQUIRE_PQ_INTEROP").map(|v| v == "1").unwrap_or(false) {
-            panic!("{} (AYSSH_REQUIRE_PQ_INTEROP=1)", what);
-        }
         eprintln!("SKIPPED: {}", what);
         false
     };
@@ -50,14 +50,16 @@ fn openssh_pq_available() -> bool {
             .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect::<Vec<_>>())
             .unwrap_or_default()
     };
-    if !query("kex").iter().any(|l| l == KEX) {
-        return missing(format!("{} does not offer {}", ssh, KEX));
+    if Command::new(&ssh).arg("-V").output().is_err() {
+        return missing(format!("{} not found (install OpenSSH or set AYSSH_SSH)", ssh));
     }
+    assert!(query("kex").iter().any(|l| l == KEX),
+        "{} does not offer {}, which every OpenSSH since 10.0 has", ssh, KEX);
     if !query("key").iter().any(|l| l == PQ_KEY) {
         return missing(format!("{} does not support {}", ssh, PQ_KEY));
     }
     if !Path::new(&tool("AYSSH_SSHD", "/usr/sbin/sshd")).exists() {
-        return missing("sshd not found (set AYSSH_SSHD)".to_string());
+        return missing("sshd not found (install OpenSSH or set AYSSH_SSHD)".to_string());
     }
     true
 }

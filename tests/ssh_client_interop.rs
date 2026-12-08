@@ -489,6 +489,15 @@ fn test_openssh_client_kex_negotiation() {
     assert!(passed >= 2, "At least 2 KEX algorithms should work against real ssh client");
 }
 
+/// PQ kex methods in every OpenSSH release since 10.0 (mlkem768x25519 is its default):
+/// a missing one is a failure, not a skip. Newer methods (mlkem768nistp256) and the
+/// ML-DSA key types are not in a release yet, so those still skip with a SKIPPED line.
+const RELEASED_PQ_KEX: &[&str] = &[
+    "mlkem768x25519-sha256",
+    "sntrup761x25519-sha512",
+    "sntrup761x25519-sha512@openssh.com",
+];
+
 /// Hybrid PQ kex, SERVER side: the OpenSSH client is restricted to ONE hybrid kex, so a
 /// successful session means our server negotiated and ran exactly that method. Strict: every
 /// method the client supports must work, 4 connections each (the string-vs-mpint K bug in
@@ -510,8 +519,8 @@ fn test_openssh_client_hybrid_pq_kex_against_our_server() {
     let mut tested = 0;
     for kex in kexes {
         if !supported.lines().any(|l| l.trim() == kex) {
-            if std::env::var("AYSSH_REQUIRE_PQ_INTEROP").is_ok() {
-                panic!("ssh client does not offer {} but AYSSH_REQUIRE_PQ_INTEROP is set", kex);
+            if RELEASED_PQ_KEX.contains(&kex) {
+                panic!("ssh client does not offer {}, which every OpenSSH since 10.0 has", kex);
             }
             eprintln!("  SKIPPED kex={}: not offered by this ssh client", kex);
             continue;
@@ -1412,9 +1421,6 @@ fn test_openssh_client_with_mldsa87_host_key() {
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let ssh_path = find_ssh().unwrap();
     if !mldsa87_supported(&ssh_path) {
-        if std::env::var("AYSSH_REQUIRE_PQ_INTEROP").map(|v| v == "1").unwrap_or(false) {
-            panic!("ssh-mldsa87-p384 not supported by ssh (AYSSH_REQUIRE_PQ_INTEROP=1)");
-        }
         eprintln!("SKIPPED: ssh-mldsa87-p384 not supported by ssh");
         return;
     }
@@ -1477,9 +1483,6 @@ fn test_openssh_client_with_mldsa44_host_key() {
     let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let ssh_path = find_ssh().unwrap();
     if !mldsa44_supported(&ssh_path) {
-        if std::env::var("AYSSH_REQUIRE_PQ_INTEROP").map(|v| v == "1").unwrap_or(false) {
-            panic!("ssh-mldsa44-ed25519 not supported by ssh (AYSSH_REQUIRE_PQ_INTEROP=1)");
-        }
         eprintln!("SKIPPED: ssh-mldsa44-ed25519 not supported by ssh");
         return;
     }
