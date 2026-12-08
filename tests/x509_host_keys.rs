@@ -231,7 +231,12 @@ async fn transport_rejects_bad_exchange_signature_before_saving_tofu_pin() {
         }
         stream.write_all(b"SSH-2.0-x509-test\r\n").await.unwrap();
         read_packet(&mut stream).await;
-        let proposal = generate_client_kexinit_with_x509(None, None, None, true);
+        // Offer only finite-field DH so the client cannot pick a PQ or ECDH kex: the
+        // reply below is a DH reply.
+        let proposal = only_kex(
+            &generate_client_kexinit_with_x509(None, None, None, true),
+            "diffie-hellman-group14-sha256",
+        );
         send_packet(&mut stream, &proposal).await;
         read_packet(&mut stream).await;
         let mut reply = vec![31];
@@ -276,4 +281,13 @@ async fn transport_rejects_bad_exchange_signature_before_saving_tofu_pin() {
     );
     drop(transport);
     server.await.unwrap();
+}
+
+/// Replace the kex name-list (the first name-list, after type byte and cookie) of a KEXINIT.
+fn only_kex(kexinit: &[u8], kex: &str) -> Vec<u8> {
+    let len = u32::from_be_bytes(kexinit[17..21].try_into().unwrap()) as usize;
+    let mut out = kexinit[..17].to_vec();
+    string(&mut out, kex.as_bytes());
+    out.extend_from_slice(&kexinit[21 + len..]);
+    out
 }

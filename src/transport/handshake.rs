@@ -112,7 +112,7 @@ pub fn generate_client_kexinit_with_x509(
     rand::rngs::OsRng.fill_bytes(&mut cookie);
     buf.put(&cookie[..]);
 
-    let default_kex = "mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,diffie-hellman-group14-sha256,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,kex-strict-c-v00@openssh.com";
+    let default_kex = "mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,diffie-hellman-group14-sha256,diffie-hellman-group14-sha1,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,kex-strict-c-v00@openssh.com";
     let kex_list = if let Some(pref) = preferred_kex {
         let others: Vec<&str> = default_kex.split(',').filter(|k| *k != pref).collect();
         format!("{},{}", pref, others.join(","))
