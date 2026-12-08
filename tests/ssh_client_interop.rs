@@ -489,6 +489,62 @@ fn test_openssh_client_kex_negotiation() {
     assert!(passed >= 2, "At least 2 KEX algorithms should work against real ssh client");
 }
 
+/// Hybrid PQ kex, SERVER side: the OpenSSH client is restricted to ONE hybrid kex, so a
+/// successful session means our server negotiated and ran exactly that method. Strict: every
+/// method the client supports must work, 4 connections each (the string-vs-mpint K bug in
+/// 0de159b failed about half of all connections, so one lucky run would not show it).
+#[test]
+fn test_openssh_client_hybrid_pq_kex_against_our_server() {
+    skip_if_no_ssh!();
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let ssh_path = find_ssh().unwrap();
+    let supported = Command::new(&ssh_path).args(["-Q", "kex"]).output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+
+    let kexes = [
+        "mlkem768x25519-sha256",
+        "mlkem768nistp256-sha256",
+        "sntrup761x25519-sha512",
+        "sntrup761x25519-sha512@openssh.com",
+    ];
+    let mut tested = 0;
+    for kex in kexes {
+        if !supported.lines().any(|l| l.trim() == kex) {
+            if std::env::var("AYSSH_REQUIRE_PQ_INTEROP").is_ok() {
+                panic!("ssh client does not offer {} but AYSSH_REQUIRE_PQ_INTEROP is set", kex);
+            }
+            eprintln!("  SKIPPED kex={}: not offered by this ssh client", kex);
+            continue;
+        }
+        for attempt in 1..=4 {
+            let ssh_path = ssh_path.clone();
+            run_server_test(
+                HostKeyPair::generate_ed25519(),
+                // Server offers exactly this kex (mlkem768nistp256 is not in its default list).
+                AlgorithmFilter { kex: Some(kex.to_string()), cipher: None, mac: None },
+                move |port| {
+                    let mut args = ssh_base_args(port);
+                    args.extend([
+                        "-o".into(), format!("KexAlgorithms={}", kex),
+                        "-o".into(), "PreferredAuthentications=publickey".to_string(),
+                        "-i".into(), "tests/keys/test_ed25519".into(),
+                        "-l".into(), "testuser".into(),
+                        "127.0.0.1".into(),
+                        "cat".into(),
+                    ]);
+                    let output = Command::new(&ssh_path).args(&args).output().expect("Failed to run ssh");
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    assert!(stdout.contains("INTEROP_OK"),
+                        "kex={} attempt {}: no INTEROP_OK; stderr: {}", kex, attempt,
+                        String::from_utf8_lossy(&output.stderr));
+                },
+            );
+        }
+        tested += 1;
+    }
+    eprintln!("  hybrid PQ kex against our server: {} methods x 4 connections ok", tested);
+}
+
 /// Test that OpenSSH client defaults to chacha20-poly1305 with our server
 /// (it's OpenSSH's preferred cipher). This validates our chacha20 server-side
 /// decryption works with the most common real-world negotiation.
