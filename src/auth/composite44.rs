@@ -126,6 +126,16 @@ pub fn sign_wire(key: &Composite44Key, msg: &[u8]) -> Result<Vec<u8>, SshError> 
     Ok(wire.to_vec())
 }
 
+/// Check that `blob` is a well-formed ssh-mldsa44-ed25519 public key blob.
+pub(crate) fn check_public_blob(blob: &[u8]) -> Result<(), SshError> {
+    let (_, ed_pk) = parse_public_blob(blob)?;
+    let ed_pk: [u8; 32] = ed_pk.try_into()
+        .map_err(|_| SshError::CryptoError("Ed25519 public key must be 32 bytes".into()))?;
+    ed25519_dalek::VerifyingKey::from_bytes(&ed_pk)
+        .map_err(|e| SshError::CryptoError(format!("Ed25519 public key parse: {}", e)))?;
+    Ok(())
+}
+
 /// Structural view of a parsed public key blob
 fn parse_public_blob(blob: &[u8]) -> Result<(Vec<u8>, Vec<u8>), SshError> {
     let mut cursor = BytesMut::from(blob);

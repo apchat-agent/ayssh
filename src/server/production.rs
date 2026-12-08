@@ -19,6 +19,10 @@ use tokio::time::timeout;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const WINDOW: u32 = 1024 * 1024;
 const PACKET: usize = 32 * 1024;
+const ED25519: &[u8] = b"ssh-ed25519";
+const MLDSA44_ED25519: &[u8] = b"ssh-mldsa44-ed25519";
+/// Accepted user-key algorithms, also advertised as server-sig-algs (RFC 8308).
+const USER_KEY_ALGORITHMS: &[u8] = b"ssh-ed25519,ssh-mldsa44-ed25519";
 
 /// Fixed categories for rejected RFC 4252 authentication attempts.
 /// These carry no password, signature, arbitrary error string or method payload.
@@ -42,7 +46,8 @@ pub enum AuthRejectionReason {
 #[async_trait]
 pub trait ServerHandler: Send + Sync {
     /// Authorize this key for this account. Unsupported key algorithms are
-    /// rejected before this callback; currently only `ssh-ed25519` is supported.
+    /// rejected before this callback; `ssh-ed25519` and `ssh-mldsa44-ed25519`
+    /// are supported.
     async fn authorize_public_key(&self, username: &str, public_key: &[u8]) -> bool;
 
     /// Observe one rejected authentication attempt, before its failure response.
@@ -89,7 +94,7 @@ pub async fn serve_connection<H: ServerHandler + ?Sized>(
             stream,
             host_key,
             &AlgorithmFilter::default(),
-            Some(b"ssh-ed25519"),
+            Some(USER_KEY_ALGORITHMS),
         )
         .await?;
         let username = authenticate(&mut io, &session_id, handler).await?;
@@ -255,7 +260,7 @@ async fn authenticate<H: ServerHandler + ?Sized>(
         let signed_prefix = request.len() - fields.0.len();
         let signature = if signed { Some(fields.string()?) } else { None };
         fields.end()?;
-        if algorithm != b"ssh-ed25519" {
+        if algorithm != ED25519 && algorithm != MLDSA44_ED25519 {
             handler
                 .auth_refused(
                     Some(username),
@@ -266,7 +271,7 @@ async fn authenticate<H: ServerHandler + ?Sized>(
             io.send_message(&failure).await?;
             continue;
         }
-        if decode_public_key(blob).is_err() {
+        if check_public_key(algorithm, blob).is_err() {
             handler
                 .auth_refused(
                     Some(username),
@@ -309,7 +314,7 @@ async fn authenticate<H: ServerHandler + ?Sized>(
 
 fn decode_public_key(blob: &[u8]) -> Result<ed25519_dalek::VerifyingKey, SshError> {
     let mut fields = Fields(blob);
-    if fields.string()? != b"ssh-ed25519" {
+    if fields.string()? != ED25519 {
         return Err(protocol("Unsupported public key algorithm"));
     }
     let bytes: &[u8; 32] = fields
@@ -319,6 +324,18 @@ fn decode_public_key(blob: &[u8]) -> Result<ed25519_dalek::VerifyingKey, SshErro
     fields.end()?;
     ed25519_dalek::VerifyingKey::from_bytes(bytes)
         .map_err(|_| protocol("Invalid Ed25519 public key"))
+}
+
+/// The blob must be a well-formed key of the algorithm named in the request.
+fn check_public_key(algorithm: &[u8], blob: &[u8]) -> Result<(), SshError> {
+    if Fields(blob).string()? != algorithm {
+        return Err(protocol("Public key algorithm does not match the request"));
+    }
+    match algorithm {
+        ED25519 => decode_public_key(blob).map(|_| ()),
+        MLDSA44_ED25519 => crate::auth::composite44::check_public_blob(blob),
+        _ => Err(protocol("Unsupported public key algorithm")),
+    }
 }
 
 /// Verify the RFC 4252 section 7 signature over the original transport session
@@ -331,19 +348,29 @@ fn verify_signature(
     signature_blob: &[u8],
 ) -> bool {
     let verify = || -> Result<(), SshError> {
-        let key = decode_public_key(public_key_blob)?;
+        let algorithm = Fields(public_key_blob).string()?;
         let mut fields = Fields(signature_blob);
-        if fields.string()? != b"ssh-ed25519" {
+        if fields.string()? != algorithm {
             return Err(protocol("Unsupported signature algorithm"));
         }
-        let signature = ed25519_dalek::Signature::from_slice(fields.string()?)
-            .map_err(|_| protocol("Invalid Ed25519 signature length"))?;
+        let signature = fields.string()?;
         fields.end()?;
         let mut signed_data = Vec::new();
         string(&mut signed_data, session_id);
         signed_data.extend_from_slice(request_prefix);
-        key.verify_strict(&signed_data, &signature)
-            .map_err(|_| protocol("Invalid authentication signature"))
+        match algorithm {
+            ED25519 => {
+                let key = decode_public_key(public_key_blob)?;
+                let signature = ed25519_dalek::Signature::from_slice(signature)
+                    .map_err(|_| protocol("Invalid Ed25519 signature length"))?;
+                key.verify_strict(&signed_data, &signature)
+                    .map_err(|_| protocol("Invalid authentication signature"))
+            }
+            MLDSA44_ED25519 => {
+                crate::auth::composite44::verify(public_key_blob, &signed_data, signature)
+            }
+            _ => Err(protocol("Unsupported public key algorithm")),
+        }
     };
     verify().is_ok()
 }
@@ -812,5 +839,65 @@ mod signature_tests {
         ] {
             assert!(!verify_signature(&session, &request, &blob, &malformed));
         }
+    }
+
+    // ssh-mldsa44-ed25519 user keys (draft-ietf-sshm-mldsa-composite, OpenSSH 10.x).
+    fn mldsa44_request(username: &[u8], key_blob: &[u8]) -> Vec<u8> {
+        let mut request = vec![50];
+        wire_string(&mut request, username);
+        wire_string(&mut request, b"ssh-connection");
+        wire_string(&mut request, b"publickey");
+        request.push(1);
+        wire_string(&mut request, b"ssh-mldsa44-ed25519");
+        wire_string(&mut request, key_blob);
+        request
+    }
+
+    fn mldsa44_sign(key: &crate::auth::composite44::Composite44Key, session_id: &[u8], request: &[u8]) -> Vec<u8> {
+        let mut signed_data = Vec::new();
+        wire_string(&mut signed_data, session_id);
+        signed_data.extend_from_slice(request);
+        crate::auth::composite44::sign_wire(key, &signed_data).unwrap()
+    }
+
+    #[test]
+    fn mldsa44_signed_authentication_is_verified_and_bound_to_the_request() {
+        let key = crate::auth::composite44::Composite44Key::new([3; 32], [5; 32]);
+        let blob = key.ssh_public_key_blob();
+        let request = mldsa44_request(b"alice", &blob);
+        let session = [11; 32];
+        let signature = mldsa44_sign(&key, &session, &request);
+        assert!(super::check_public_key(b"ssh-mldsa44-ed25519", &blob).is_ok());
+        assert!(verify_signature(&session, &request, &blob, &signature));
+        assert!(!verify_signature(&session, &mldsa44_request(b"carol", &blob), &blob, &signature));
+        assert!(!verify_signature(&[12; 32], &request, &blob, &signature));
+
+        let other = crate::auth::composite44::Composite44Key::new([4; 32], [5; 32]);
+        assert!(!verify_signature(&session, &request, &other.ssh_public_key_blob(), &signature));
+
+        // Flip one byte in the ML-DSA half and one in the Ed25519 half: both halves must hold.
+        for index in [40, signature.len() - 1] {
+            let mut forged = signature.clone();
+            forged[index] ^= 1;
+            assert!(!verify_signature(&session, &request, &blob, &forged), "byte {}", index);
+        }
+    }
+
+    #[test]
+    fn key_algorithm_must_match_the_request_and_the_signature() {
+        let composite = crate::auth::composite44::Composite44Key::new([3; 32], [5; 32]);
+        let composite_blob = composite.ssh_public_key_blob();
+        let ed = SigningKey::from_bytes(&[7; 32]);
+        let ed_blob = public_blob(&ed);
+        assert!(super::check_public_key(b"ssh-ed25519", &composite_blob).is_err());
+        assert!(super::check_public_key(b"ssh-mldsa44-ed25519", &ed_blob).is_err());
+
+        // An Ed25519 signature presented for a composite key is refused, and vice versa.
+        let session = [11; 32];
+        let composite_request = mldsa44_request(b"alice", &composite_blob);
+        assert!(!verify_signature(&session, &composite_request, &composite_blob,
+            &sign(&ed, &session, &composite_request)));
+        let ed_request = request(b"alice", &ed_blob);
+        assert!(!verify_signature(&session, &ed_request, &ed_blob, &mldsa44_sign(&composite, &session, &ed_request)));
     }
 }

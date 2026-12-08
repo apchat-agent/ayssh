@@ -7,11 +7,11 @@
 //! - ayssh client -> OpenSSH sshd: mlkem768x25519-sha256 kex, ssh-mldsa44-ed25519 host key,
 //!   ssh-mldsa44-ed25519 user key, then `exec`.
 //! - OpenSSH ssh -> ayssh server (`serve_connection`): mlkem768x25519-sha256 kex,
-//!   ssh-mldsa44-ed25519 host key checked against a pinned known_hosts entry, then `exec`.
-//!   The user key is ed25519: the production server accepts only ssh-ed25519 user keys.
+//!   ssh-mldsa44-ed25519 host key checked against a pinned known_hosts entry,
+//!   ssh-mldsa44-ed25519 user key, then `exec`.
 //!
-//! Each direction also has a negative run (wrong user key / wrong pinned host key) to show
-//! the positive run passed because the credentials were checked, not skipped.
+//! Negative runs (a user key that is not authorized, a wrong pinned host key) show that the
+//! positive runs passed because the credentials were checked, not skipped.
 //!
 //! Needs an OpenSSH with ML-DSA support (10.x). Point at it with AYSSH_SSHD, AYSSH_SSH and
 //! AYSSH_SSH_KEYGEN; without one the tests skip, unless AYSSH_REQUIRE_PQ_INTEROP=1:
@@ -188,14 +188,22 @@ impl ServerHandler for Handler {
     }
 }
 
-/// Runs OpenSSH `ssh` against an ayssh server on 127.0.0.1 with a fresh PQ host key.
-/// `pinned_host_key` is what goes into known_hosts (StrictHostKeyChecking=yes).
-async fn openssh_to_ayssh(pinned_host_key: Option<&HostKeyPair>) -> std::process::Output {
+/// Runs OpenSSH `ssh` against an ayssh server on 127.0.0.1 with a fresh PQ host key and a
+/// fresh PQ user key. `pinned_host_key` is what goes into known_hosts (StrictHostKeyChecking=yes);
+/// with `authorize_user_key` false the server authorizes a different fresh key instead.
+async fn openssh_to_ayssh(pinned_host_key: Option<&HostKeyPair>, authorize_user_key: bool) -> std::process::Output {
     let dir = tempfile::tempdir().unwrap();
     let user_key: PathBuf = dir.path().join("user_key");
-    keygen(&user_key, "ed25519");
+    keygen(&user_key, "mldsa44-ed25519");
+    let authorized: PathBuf = if authorize_user_key {
+        user_key.clone()
+    } else {
+        let other = dir.path().join("other_user_key");
+        keygen(&other, "mldsa44-ed25519");
+        other
+    };
     let key_blob = base64::engine::general_purpose::STANDARD
-        .decode(pub_line(&user_key).split_whitespace().nth(1).unwrap())
+        .decode(pub_line(&authorized).split_whitespace().nth(1).unwrap())
         .unwrap();
 
     let host_key = HostKeyPair::generate_mldsa44_ed25519();
@@ -222,6 +230,7 @@ async fn openssh_to_ayssh(pinned_host_key: Option<&HostKeyPair>) -> std::process
                "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5"])
         .arg("-o").arg(format!("KexAlgorithms={}", KEX))
         .arg("-o").arg(format!("HostKeyAlgorithms={}", PQ_KEY))
+        .arg("-o").arg(format!("PubkeyAcceptedAlgorithms={}", PQ_KEY))
         .arg("-o").arg(format!("UserKnownHostsFile={}", known_hosts.display()))
         .arg("-i").arg(&user_key)
         .arg("-p").arg(port.to_string())
@@ -238,7 +247,7 @@ async fn openssh_to_ayssh(pinned_host_key: Option<&HostKeyPair>) -> std::process
 #[tokio::test]
 async fn openssh_client_to_ayssh_server_pq_end_to_end() {
     if !openssh_pq_available() { return; }
-    let output = openssh_to_ayssh(None).await;
+    let output = openssh_to_ayssh(None, true).await;
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("E2E-PQ-OK"),
         "ssh -> ayssh failed: status {:?}, stdout {:?}, stderr {:?}",
@@ -250,7 +259,7 @@ async fn openssh_client_to_ayssh_server_pq_end_to_end() {
 async fn openssh_client_refuses_ayssh_server_with_wrong_pinned_host_key() {
     if !openssh_pq_available() { return; }
     let other_host_key = HostKeyPair::generate_mldsa44_ed25519();
-    let output = openssh_to_ayssh(Some(&other_host_key)).await;
+    let output = openssh_to_ayssh(Some(&other_host_key), true).await;
     assert!(!output.status.success(), "ssh must refuse a host key that differs from known_hosts");
     assert!(
         !String::from_utf8_lossy(&output.stdout).contains("E2E-PQ-OK"),
@@ -259,4 +268,14 @@ async fn openssh_client_refuses_ayssh_server_with_wrong_pinned_host_key() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("HOST IDENTIFICATION HAS CHANGED") || stderr.contains("Host key verification failed"),
         "expected a host key failure, got: {}", stderr);
+}
+
+#[tokio::test]
+async fn ayssh_server_rejects_unauthorized_pq_user_key() {
+    if !openssh_pq_available() { return; }
+    let output = openssh_to_ayssh(None, false).await;
+    assert!(!output.status.success(), "a user key the server did not authorize must not log in");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("E2E-PQ-OK"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Permission denied"), "expected an auth refusal, got: {}", stderr);
 }
