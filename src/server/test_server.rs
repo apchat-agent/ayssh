@@ -298,8 +298,14 @@ pub(crate) async fn server_transport_handshake(
 
     // Generate server's ephemeral key and compute shared secret
     use rand::rngs::OsRng;
-    kex_context.generate_client_key(&mut OsRng)?;
-    let server_ephemeral = kex_context.client_ephemeral.clone().unwrap();
+    if kex_algorithm.is_hybrid() {
+        // Hybrid: server needs classical keypair only; KEM ciphertext is
+        // computed after the client's KEM pk is known (in compute_shared_secret).
+        kex_context.generate_server_hybrid_classical(&mut OsRng)?;
+    } else {
+        kex_context.generate_client_key(&mut OsRng)?;
+    }
+    let server_ephemeral = kex_context.client_ephemeral.clone().unwrap_or_default();
 
     // Process client's ephemeral key
     // process_server_kex_init expects the data AFTER the host key string
@@ -316,6 +322,13 @@ pub(crate) async fn server_transport_handshake(
         crate::transport::handshake::disconnect_kex_failed(&mut io.stream).await;
         return Err(error.into());
     }
+    if kex_algorithm.is_hybrid() {
+        // process_server_kex_init parsed client e; for the hybrid server path we
+        // need the client's KEM public key and classical public key. `kem_client_pk`
+        // is set there. Also client_ephemeral (server classical pub) is NOT the f.
+        // e must NOT be hashed as client_ephemeral yet — it is set below after
+        // compute_shared_secret, when f is assembled.
+    }
 
     // For the exchange hash, swap client/server ephemeral keys:
     // client_ephemeral in KexContext = server's key (f), but for hash we need it as client's (e)
@@ -325,16 +338,24 @@ pub(crate) async fn server_transport_handshake(
     // server_ephemeral = what process_server_kex_init stored = client's e (length-prefixed)
     // But build_hash_input uses client_ephemeral as e and server_ephemeral as f
     // So we need to SWAP them for the server side:
-    let _server_f = kex_context.client_ephemeral.take();
-    let _client_e_lp = kex_context.server_ephemeral.take();
-    kex_context.client_ephemeral = Some(client_e.to_vec()); // e = client's raw key
-    kex_context.server_ephemeral = Some({
-        // f needs to be length-prefixed for the hash
-        let mut f_lp = Vec::with_capacity(4 + server_ephemeral.len());
-        f_lp.extend_from_slice(&(server_ephemeral.len() as u32).to_be_bytes());
-        f_lp.extend_from_slice(&server_ephemeral);
-        f_lp
-    });
+    if kex_algorithm.is_hybrid() {
+        // Keep e raw as client_ephemeral; f is assembled in compute_shared_secret.
+        let _server_f = kex_context.client_ephemeral.take();
+        let _client_e_lp = kex_context.server_ephemeral.take();
+        kex_context.client_ephemeral = Some(client_e.to_vec()); // e = client's raw key
+        kex_context.server_ephemeral = None;
+    } else {
+        let _server_f = kex_context.client_ephemeral.take();
+        let _client_e_lp = kex_context.server_ephemeral.take();
+        kex_context.client_ephemeral = Some(client_e.to_vec()); // e = client's raw key
+        kex_context.server_ephemeral = Some({
+            // f needs to be length-prefixed for the hash
+            let mut f_lp = Vec::with_capacity(4 + server_ephemeral.len());
+            f_lp.extend_from_slice(&(server_ephemeral.len() as u32).to_be_bytes());
+            f_lp.extend_from_slice(&server_ephemeral);
+            f_lp
+        });
+    }
 
     // Compute shared secret and session ID
     if let Err(error) = kex_context.compute_shared_secret() {
@@ -351,14 +372,20 @@ pub(crate) async fn server_transport_handshake(
 
     // Build KEXDH_REPLY: msg_type(31) || string(K_S) || mpint(f) || string(sig)
     let host_key_blob = host_key.public_key_blob();
+    // f = server's ephemeral (raw). For hybrids it is assembled in compute_shared_secret.
+    let f_raw: Vec<u8> = if kex_algorithm.is_hybrid() {
+        kex_context.server_f_raw.clone().unwrap_or_default()
+    } else {
+        server_ephemeral
+    };
     let mut reply_payload = BytesMut::new();
     reply_payload.put_u8(31); // SSH_MSG_KEXDH_REPLY
     // K_S (host key blob as SSH string)
     reply_payload.put_u32(host_key_blob.len() as u32);
     reply_payload.put_slice(&host_key_blob);
     // f (server's ephemeral public key as SSH string/mpint)
-    reply_payload.put_u32(server_ephemeral.len() as u32);
-    reply_payload.put_slice(&server_ephemeral);
+    reply_payload.put_u32(f_raw.len() as u32);
+    reply_payload.put_slice(&f_raw);
     // signature
     reply_payload.put_u32(signature.len() as u32);
     reply_payload.put_slice(&signature);

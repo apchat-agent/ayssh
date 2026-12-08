@@ -8,6 +8,7 @@
 
 use base64::Engine as _;
 use crate::auth::composite::{CompositeKey, MLDSA87_PUBLICKEY_LEN, ECDSA_POINT_LEN};
+use crate::auth::composite44::Composite44Key;
 use crate::error::SshError;
 use rsa::pkcs8::DecodePrivateKey;
 use sha2::{Digest, Sha256};
@@ -24,6 +25,8 @@ pub enum KeyType {
     Ed25519,
     /// Composite ML-DSA-87 + ECDSA P-384 key
     Composite,
+    /// Composite ML-DSA-44 + Ed25519 key
+    Composite44,
 }
 
 /// ECDSA curves
@@ -48,6 +51,8 @@ pub enum PrivateKey {
     Ed25519(ed25519_dalek::SigningKey),
     /// Composite ML-DSA-87 + ECDSA P-384 private key
     Composite(CompositeKey),
+    /// Composite ML-DSA-44 + Ed25519 private key
+    Composite44(Composite44Key),
 }
 
 /// Parsed public key
@@ -495,6 +500,84 @@ impl PrivateKey {
 
                 Ok(PrivateKey::Composite(key))
             }
+            "ssh-mldsa44-ed25519" => {
+                // OpenSSH private key blob format (composite):
+                // uint32 checkint1, uint32 checkint2,
+                // string key_type ("ssh-mldsa44-ed25519"),
+                // string public_blob (mldsa_pk || ed25519_pk),
+                // string private_body (mldsa_seed || ed25519_seed), padding
+                let mut ec_cursor = Cursor::new(&priv_key_blob);
+
+                let mut skip = [0u8; 8];
+                ec_cursor.read_exact(&mut skip)
+                    .map_err(|_| SshError::CryptoError("MLDSA44-ED25519: cannot read checkints".into()))?;
+
+                let mut len_buf = [0u8; 4];
+                ec_cursor.read_exact(&mut len_buf)
+                    .map_err(|_| SshError::CryptoError("MLDSA44-ED25519: cannot read key_type length".into()))?;
+                let kt_len = u32::from_be_bytes(len_buf) as usize;
+                let mut kt = vec![0u8; kt_len];
+                ec_cursor.read_exact(&mut kt)
+                    .map_err(|_| SshError::CryptoError("MLDSA44-ED25519: cannot read key_type".into()))?;
+                if String::from_utf8_lossy(&kt) != "ssh-mldsa44-ed25519" {
+                    return Err(SshError::CryptoError(format!(
+                        "MLDSA44-ED25519: unexpected key_type '{}'", String::from_utf8_lossy(&kt)
+                    )));
+                }
+
+                ec_cursor.read_exact(&mut len_buf)
+                    .map_err(|_| SshError::CryptoError("MLDSA44-ED25519: cannot read public blob length".into()))?;
+                let pub_len = u32::from_be_bytes(len_buf) as usize;
+                let mut pub_blob = vec![0u8; pub_len];
+                ec_cursor.read_exact(&mut pub_blob)
+                    .map_err(|_| SshError::CryptoError(format!("MLDSA44-ED25519: cannot read public blob (len={})", pub_len)))?;
+
+                ec_cursor.read_exact(&mut len_buf)
+                    .map_err(|_| SshError::CryptoError("MLDSA44-ED25519: cannot read private body length".into()))?;
+                let sk_len = u32::from_be_bytes(len_buf) as usize;
+                let mut sk = vec![0u8; sk_len];
+                ec_cursor.read_exact(&mut sk)
+                    .map_err(|_| SshError::CryptoError(format!("MLDSA44-ED25519: cannot read private body (len={})", sk_len)))?;
+
+                if sk.len() != 64 {
+                    return Err(SshError::CryptoError(format!(
+                        "MLDSA44-ED25519: private body must be 64 bytes, got {}", sk.len()
+                    )));
+                }
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&sk[..32]);
+                let mut ed25519_seed = [0u8; 32];
+                ed25519_seed.copy_from_slice(&sk[32..64]);
+
+                let key = Composite44Key::new(seed, ed25519_seed);
+
+                // Validate: derived public blob must match the public blob stored in the file
+                let expected = pub_blob; // pk_content: mldsa_pk || ed25519_pk
+                if expected.len() != crate::auth::composite44::PK_LEN {
+                    return Err(SshError::CryptoError(format!(
+                        "MLDSA44-ED25519: public blob content len {} != {}", expected.len(), crate::auth::composite44::PK_LEN
+                    )));
+                }
+                let derived = key.ssh_public_key_blob();
+                // derived is algo string + content; extract content
+                let derived_content = {
+                    let algo_len = u32::from_be_bytes([derived[0], derived[1], derived[2], derived[3]]) as usize;
+                    let mut cur = std::io::Cursor::new(&derived[4 + algo_len..]);
+                    let mut len_buf = [0u8; 4];
+                    std::io::Read::read_exact(&mut cur, &mut len_buf).unwrap();
+                    let plen = u32::from_be_bytes(len_buf) as usize;
+                    let mut buf = vec![0u8; plen];
+                    std::io::Read::read_exact(&mut cur, &mut buf).unwrap();
+                    buf
+                };
+                if derived_content != expected {
+                    return Err(SshError::CryptoError(
+                        "MLDSA44-ED25519: derived public key does not match stored public key".into(),
+                    ));
+                }
+
+                Ok(PrivateKey::Composite44(key))
+            }
             "ssh-ed25519" => {
                 // OpenSSH Ed25519 private key blob format:
                 // uint32 checkint1, uint32 checkint2,
@@ -819,6 +902,7 @@ impl PrivateKey {
             PrivateKey::Ecdsa(curve, _) => KeyType::Ecdsa(curve.clone()),
             PrivateKey::Ed25519(_) => KeyType::Ed25519,
             PrivateKey::Composite(_) => KeyType::Composite,
+            PrivateKey::Composite44(_) => KeyType::Composite44,
         }
     }
 
@@ -834,6 +918,7 @@ impl PrivateKey {
                 EcdsaCurve::Nistp521 => "ecdsa-sha2-nistp521",
             }],
             PrivateKey::Composite(_) => vec!["ssh-mldsa87-p384"],
+            PrivateKey::Composite44(_) => vec!["ssh-mldsa44-ed25519"],
         }
     }
 
@@ -906,6 +991,10 @@ impl PrivateKey {
                 buf.extend_from_slice(&key.ssh_public_key_blob());
                 return Ok(buf.to_vec());
             }
+            PrivateKey::Composite44(key) => {
+                buf.extend_from_slice(&key.ssh_public_key_blob());
+                return Ok(buf.to_vec());
+            }
         }
 
         Ok(buf.to_vec())
@@ -921,6 +1010,11 @@ impl PrivateKey {
                 use crate::auth::signature::SshSignature;
                 let sig_blob = crate::auth::composite::sign(key, data)?;
                 return Ok(SshSignature::new("ssh-mldsa87-p384", sig_blob));
+            }
+            PrivateKey::Composite44(key) => {
+                use crate::auth::signature::SshSignature;
+                let sig_blob = crate::auth::composite44::sign(key, data)?;
+                return Ok(SshSignature::new("ssh-mldsa44-ed25519", sig_blob));
             }
             PrivateKey::Ecdsa(curve, scalar) => match curve {
                 EcdsaCurve::Nistp256 => {
@@ -1035,6 +1129,13 @@ impl PrivateKey {
                     key_type: KeyType::Composite,
                     blob: key.ssh_public_key_blob(),
                     algorithm: "ssh-mldsa87-p384".to_string(),
+                })
+            }
+            PrivateKey::Composite44(key) => {
+                Ok(PublicKey {
+                    key_type: KeyType::Composite44,
+                    blob: key.ssh_public_key_blob(),
+                    algorithm: "ssh-mldsa44-ed25519".to_string(),
                 })
             }
             PrivateKey::Ed25519(key) => {

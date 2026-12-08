@@ -4,6 +4,7 @@
 //! Used by the test SSH server for KEXDH_REPLY signatures.
 
 use crate::auth::composite::CompositeKey;
+use crate::auth::composite44::Composite44Key;
 use crate::error::SshError;
 use bytes::{BufMut, BytesMut};
 
@@ -26,6 +27,8 @@ pub enum HostKeyPair {
     Ecdsa(EcdsaCurve, Vec<u8>),
     /// Composite ML-DSA-87 + ECDSA P-384 host key
     MlDsa87P384(CompositeKey),
+    /// Composite ML-DSA-44 + Ed25519 host key
+    MlDsa44Ed25519(Composite44Key),
 }
 
 impl HostKeyPair {
@@ -76,6 +79,16 @@ impl HostKeyPair {
         Self::Ecdsa(EcdsaCurve::Nistp521, secret.to_bytes().to_vec())
     }
 
+    /// Generate a new composite ML-DSA-44 + Ed25519 host key pair
+    pub fn generate_mldsa44_ed25519() -> Self {
+        use rand::RngCore;
+        let mut seed = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut seed);
+        let mut ed25519_seed = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut ed25519_seed);
+        Self::MlDsa44Ed25519(Composite44Key::new(seed, ed25519_seed))
+    }
+
     /// Load an ssh-mldsa87-p384 key from OpenSSH private key format
     pub fn load_openssh_mldsa87_p384(path: &std::path::Path) -> Result<Self, SshError> {
         let key_data = std::fs::read(path)
@@ -85,6 +98,18 @@ impl HostKeyPair {
         match private_key {
             crate::auth::key::PrivateKey::Composite(key) => Ok(Self::MlDsa87P384(key)),
             _ => Err(SshError::CryptoError("Expected composite mldsa87-p384 key".to_string())),
+        }
+    }
+
+    /// Load an ssh-mldsa44-ed25519 key from OpenSSH private key format
+    pub fn load_openssh_mldsa44_ed25519(path: &std::path::Path) -> Result<Self, SshError> {
+        let key_data = std::fs::read(path)
+            .map_err(|e| SshError::IoError(e))?;
+        let pem_content = String::from_utf8_lossy(&key_data);
+        let private_key = crate::auth::key::PrivateKey::parse_pem(&pem_content)?;
+        match private_key {
+            crate::auth::key::PrivateKey::Composite44(key) => Ok(Self::MlDsa44Ed25519(key)),
+            _ => Err(SshError::CryptoError("Expected composite mldsa44-ed25519 key".to_string())),
         }
     }
 
@@ -128,6 +153,7 @@ impl HostKeyPair {
             Self::Ecdsa(EcdsaCurve::Nistp384, _) => "ecdsa-sha2-nistp384",
             Self::Ecdsa(EcdsaCurve::Nistp521, _) => "ecdsa-sha2-nistp521",
             Self::MlDsa87P384(_) => "ssh-mldsa87-p384",
+            Self::MlDsa44Ed25519(_) => "ssh-mldsa44-ed25519",
         }
     }
 
@@ -140,6 +166,7 @@ impl HostKeyPair {
             Self::Ecdsa(EcdsaCurve::Nistp384, _) => &["ecdsa-sha2-nistp384"],
             Self::Ecdsa(EcdsaCurve::Nistp521, _) => &["ecdsa-sha2-nistp521"],
             Self::MlDsa87P384(_) => &["ssh-mldsa87-p384"],
+            Self::MlDsa44Ed25519(_) => &["ssh-mldsa44-ed25519"],
         }
     }
 
@@ -171,6 +198,10 @@ impl HostKeyPair {
             }
             Self::MlDsa87P384(key) => {
                 // Composite public key: string(algo) || string(mldsa_pk || string(Q))
+                buf.extend_from_slice(&key.ssh_public_key_blob());
+                return buf.to_vec();
+            }
+            Self::MlDsa44Ed25519(key) => {
                 buf.extend_from_slice(&key.ssh_public_key_blob());
                 return buf.to_vec();
             }
@@ -258,6 +289,15 @@ impl HostKeyPair {
                 buf.put_u32(sig_blob.len() as u32);
                 buf.put_slice(&sig_blob);
             }
+            Self::MlDsa44Ed25519(key) => {
+                use crate::auth::composite44;
+                let sig_blob = composite44::sign(key, data)?;
+                let algorithm = b"ssh-mldsa44-ed25519";
+                buf.put_u32(algorithm.len() as u32);
+                buf.put_slice(algorithm);
+                buf.put_u32(sig_blob.len() as u32);
+                buf.put_slice(&sig_blob);
+            }
             Self::Ecdsa(curve, scalar) => {
                 use signature::Signer;
 
@@ -307,6 +347,7 @@ impl std::fmt::Debug for HostKeyPair {
             Self::Rsa(_) => write!(f, "HostKeyPair::Rsa(...)"),
             Self::Ecdsa(curve, _) => write!(f, "HostKeyPair::Ecdsa({:?}, ...)", curve),
             Self::MlDsa87P384(_) => write!(f, "HostKeyPair::MlDsa87P384(...)"),
+            Self::MlDsa44Ed25519(_) => write!(f, "HostKeyPair::MlDsa44Ed25519(...)"),
         }
     }
 }

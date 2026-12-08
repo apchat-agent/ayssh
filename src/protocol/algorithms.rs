@@ -57,6 +57,9 @@ impl AlgorithmProposal {
     /// Default key exchange algorithms (server preference order)
     fn default_kex_algorithms() -> Vec<String> {
         vec![
+            "mlkem768x25519-sha256".to_string(),
+            "sntrup761x25519-sha512".to_string(),
+            "sntrup761x25519-sha512@openssh.com".to_string(),
             "curve25519-sha256".to_string(),
             "diffie-hellman-group14-sha256".to_string(),
             "diffie-hellman-group16-sha512".to_string(),
@@ -76,6 +79,7 @@ impl AlgorithmProposal {
             "ecdsa-sha2-nistp521".to_string(),
             "ssh-rsa".to_string(),
             "ssh-mldsa87-p384".to_string(),
+            "ssh-mldsa44-ed25519".to_string(),
         ]
     }
 
@@ -319,6 +323,12 @@ pub enum KexAlgorithm {
     EcdhSha2Nistp384,
     /// ecdh-sha2-nistp521
     EcdhSha2Nistp521,
+    /// mlkem768x25519-sha256 (PQ/T hybrid: ML-KEM-768 + X25519)
+    MlKem768X25519Sha256,
+    /// sntrup761x25519-sha512 (PQ/T hybrid: sntrup761 + X25519)
+    Sntrup761X25519Sha512,
+    /// mlkem768nistp256-sha256 (PQ/T hybrid: ML-KEM-768 + NIST P-256)
+    MlKem768Nistp256Sha256,
 }
 
 impl KexAlgorithm {
@@ -337,6 +347,80 @@ impl KexAlgorithm {
             KexAlgorithm::EcdhSha2Nistp256 => "ecdh-sha2-nistp256",
             KexAlgorithm::EcdhSha2Nistp384 => "ecdh-sha2-nistp384",
             KexAlgorithm::EcdhSha2Nistp521 => "ecdh-sha2-nistp521",
+            KexAlgorithm::MlKem768X25519Sha256 => "mlkem768x25519-sha256",
+            KexAlgorithm::Sntrup761X25519Sha512 => "sntrup761x25519-sha512",
+            KexAlgorithm::MlKem768Nistp256Sha256 => "mlkem768nistp256-sha256",
+        }
+    }
+}
+
+impl KexAlgorithm {
+    /// True for PQ/T hybrid key exchange methods (KEM + classical ECDH).
+    pub fn is_hybrid(&self) -> bool {
+        matches!(
+            self,
+            KexAlgorithm::MlKem768X25519Sha256
+                | KexAlgorithm::Sntrup761X25519Sha512
+                | KexAlgorithm::MlKem768Nistp256Sha256
+        )
+    }
+
+    /// Classical (ECDH/ X25519) curve used inside a hybrid method.
+    pub fn hybrid_curve(&self) -> Option<crate::crypto::ecdh::CurveType> {
+        match self {
+            KexAlgorithm::MlKem768X25519Sha256 | KexAlgorithm::Sntrup761X25519Sha512 => {
+                Some(crate::crypto::ecdh::CurveType::Curve25519)
+            }
+            KexAlgorithm::MlKem768Nistp256Sha256 => {
+                Some(crate::crypto::ecdh::CurveType::Nistp256)
+            }
+            _ => None,
+        }
+    }
+
+    /// Byte length of the KEM public key / ciphertext for this hybrid method.
+    pub fn hybrid_kem_pk_len(&self) -> usize {
+        match self {
+            KexAlgorithm::MlKem768X25519Sha256 | KexAlgorithm::MlKem768Nistp256Sha256 => 1184,
+            KexAlgorithm::Sntrup761X25519Sha512 => 1158,
+            _ => 0,
+        }
+    }
+
+    /// Byte length of the KEM ciphertext for this hybrid method.
+    pub fn hybrid_kem_ct_len(&self) -> usize {
+        match self {
+            KexAlgorithm::MlKem768X25519Sha256 | KexAlgorithm::MlKem768Nistp256Sha256 => 1088,
+            KexAlgorithm::Sntrup761X25519Sha512 => 1039,
+            _ => 0,
+        }
+    }
+
+    /// Byte length of the classical public key used inside a hybrid method.
+    pub fn hybrid_classical_pk_len(&self) -> usize {
+        match self.hybrid_curve() {
+            Some(crate::crypto::ecdh::CurveType::Curve25519) => 32,
+            Some(crate::crypto::ecdh::CurveType::Nistp256) => 65,
+            _ => 0,
+        }
+    }
+
+    /// Byte length of the client ephemeral blob (KEM pk || classical pk).
+    pub fn hybrid_client_ephemeral_len(&self) -> usize {
+        self.hybrid_kem_pk_len() + self.hybrid_classical_pk_len()
+    }
+
+    /// Byte length of the server ephemeral blob (KEM ct || classical pk).
+    pub fn hybrid_server_ephemeral_len(&self) -> usize {
+        self.hybrid_kem_ct_len() + self.hybrid_classical_pk_len()
+    }
+
+    /// Byte length of the classical shared secret fed into the hybrid combiner.
+    pub fn hybrid_classical_secret_len(&self) -> usize {
+        match self.hybrid_curve() {
+            Some(crate::crypto::ecdh::CurveType::Curve25519) => 32,
+            Some(crate::crypto::ecdh::CurveType::Nistp256) => 32,
+            _ => 0,
         }
     }
 }
@@ -358,6 +442,9 @@ impl FromStr for KexAlgorithm {
             "ecdh-sha2-nistp256" => Ok(KexAlgorithm::EcdhSha2Nistp256),
             "ecdh-sha2-nistp384" => Ok(KexAlgorithm::EcdhSha2Nistp384),
             "ecdh-sha2-nistp521" => Ok(KexAlgorithm::EcdhSha2Nistp521),
+            "mlkem768x25519-sha256" => Ok(KexAlgorithm::MlKem768X25519Sha256),
+            "sntrup761x25519-sha512" | "sntrup761x25519-sha512@openssh.com" => Ok(KexAlgorithm::Sntrup761X25519Sha512),
+            "mlkem768nistp256-sha256" => Ok(KexAlgorithm::MlKem768Nistp256Sha256),
             _ => Err(ProtocolError::UnsupportedAlgorithm(s.to_string())),
         }
     }
@@ -425,6 +512,8 @@ pub enum HostKeyAlgorithm {
     EcdsaNistp521,
     /// ssh-mldsa87-p384
     MlDsa87P384,
+    /// ssh-mldsa44-ed25519
+    MlDsa44Ed25519,
 }
 
 impl HostKeyAlgorithm {
@@ -437,6 +526,7 @@ impl HostKeyAlgorithm {
             HostKeyAlgorithm::EcdsaNistp384 => "ecdsa-sha2-nistp384",
             HostKeyAlgorithm::EcdsaNistp521 => "ecdsa-sha2-nistp521",
             HostKeyAlgorithm::MlDsa87P384 => "ssh-mldsa87-p384",
+            HostKeyAlgorithm::MlDsa44Ed25519 => "ssh-mldsa44-ed25519",
         }
     }
 }

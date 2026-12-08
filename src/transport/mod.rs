@@ -60,6 +60,8 @@ pub struct Transport {
     session_id: Option<Vec<u8>>,
     /// Preferred KEX algorithm (placed first in KEXINIT)
     preferred_kex: Option<String>,
+    /// Negotiated KEX algorithm after handshake (for interop assertions)
+    negotiated_kex: Option<String>,
     /// Preferred cipher algorithm (placed first in KEXINIT)
     preferred_cipher: Option<String>,
     /// Preferred MAC algorithm (placed first in KEXINIT)
@@ -130,6 +132,7 @@ impl Transport {
             recv_sequence_number: 0,
             session_id: None,
             preferred_kex: None,
+            negotiated_kex: None,
             preferred_cipher: None,
             preferred_mac: None,
             enable_x509: false,
@@ -176,6 +179,11 @@ impl Transport {
     /// Trust is an end-entity certificate fingerprint pin, without CA validation.
     pub fn set_x509_host_keys(&mut self, enabled: bool) {
         self.enable_x509 = enabled;
+    }
+
+    /// Negotiated KEX algorithm name after handshake (None before handshake)
+    pub fn negotiated_kex(&self) -> Option<&str> {
+        self.negotiated_kex.as_deref()
     }
 
     /// Set the preferred KEX algorithm
@@ -432,6 +440,7 @@ impl Transport {
             Err(error) => { handshake::disconnect_kex_failed(&mut self.stream).await; return Err(error); }
         };
         debug!("Negotiated KEX algorithm: {}", negotiated.kex);
+        self.negotiated_kex = Some(negotiated.kex.clone());
 
         // Store negotiated algorithms in handshake state
         self.handshake.enc_c2s = Some(negotiated.enc_c2s.clone());

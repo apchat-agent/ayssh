@@ -14,8 +14,47 @@ use crate::protocol;
 use bytes::{BufMut, BytesMut};
 use rand::{Rng, RngCore};
 use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha384};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use tracing::debug;
+
+
+fn decapsulate_mlkem768(dk: &ml_kem::DecapsulationKey<ml_kem::MlKem768>, ct: &[u8]) -> Option<[u8; 32]> {
+    use ml_kem::Decapsulate;
+    let ss = dk.decapsulate_slice(ct).ok()?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ss.as_slice());
+    Some(out)
+}
+
+fn encapsulate_mlkem768(pk: &[u8], m: &[u8; 32]) -> Option<(Vec<u8>, [u8; 32])> {
+    if pk.len() != 1184 {
+        return None;
+    }
+    let mut arr = [0u8; 1184];
+    arr.copy_from_slice(pk);
+    let ek = ml_kem::EncapsulationKey::<ml_kem::MlKem768>::new(&hybrid_array::Array::from(arr)).ok()?;
+    let (ct, ss) = ek.encapsulate_deterministic(&hybrid_array::Array::from(*m));
+    let mut ct_out = vec![0u8; 1088];
+    ct_out.copy_from_slice(ct.as_slice());
+    let mut ss_out = [0u8; 32];
+    ss_out.copy_from_slice(ss.as_slice());
+    Some((ct_out, ss_out))
+}
+
+fn encapsulate_sntrup761(pk: &[u8], seed: &[u8; 32]) -> Option<(Vec<u8>, [u8; 32])> {
+    if pk.len() != 1158 {
+        return None;
+    }
+    let mut arr = [0u8; 1158];
+    arr.copy_from_slice(pk);
+    let ek = sntrup761::EncapsulationKey::from(arr);
+    let (ct, ss) = ek.encapsulate_deterministic(*seed);
+    let mut ct_out = vec![0u8; 1039];
+    ct_out.copy_from_slice(ct.as_ref());
+    let mut ss_out = [0u8; 32];
+    ss_out.copy_from_slice(ss.as_ref());
+    Some((ct_out, ss_out))
+}
 
 /// Key exchange context
 #[derive(Debug)]
@@ -48,6 +87,80 @@ pub struct KexContext {
     server_kexinit: Option<Vec<u8>>,
     /// Server host key (H_S)
     server_host_key: Option<Vec<u8>>,
+    /// Client's KEM decapsulation state (hybrid key exchanges)
+    client_kem_dk: Option<HybridDecap>,
+    /// Server's KEM ciphertext (set by server-side processing)
+    server_kem_ct: Option<Vec<u8>>,
+    /// Server's KEM shared secret (set after encapsulation)
+    server_kem_shared: Option<[u8; 32]>,
+    /// Client KEM public key (server-side, set by process_server_kex_init)
+    kem_client_pk: Option<Vec<u8>>,
+    /// Server's raw ephemeral f (server-side hybrid, for reply assembly)
+    pub server_f_raw: Option<Vec<u8>>,
+}
+
+/// KEM decapsulation state for hybrid key exchanges
+///
+/// # Security notes
+/// The ML-KEM decapsulation key is secret; the sntrup761 compressed seed is secret.
+enum HybridDecap {
+    MlKem768(ml_kem::DecapsulationKey<ml_kem::MlKem768>),
+    Sntrup761([u8; 32]),
+}
+
+impl std::fmt::Debug for HybridDecap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***FILTERED***")
+    }
+}
+
+impl Clone for HybridDecap {
+    fn clone(&self) -> Self {
+        match self {
+            HybridDecap::MlKem768(dk) => {
+                let seed = dk.to_seed().expect("ML-KEM dk from seed has seed");
+                HybridDecap::MlKem768(ml_kem::DecapsulationKey::from_seed(
+                    hybrid_array::Array::from(seed),
+                ))
+            }
+            HybridDecap::Sntrup761(seed) => HybridDecap::Sntrup761(*seed),
+        }
+    }
+}
+
+impl HybridDecap {
+    /// Public key (KEM half) derived from the private state.
+    fn pk_bytes(&self) -> Vec<u8> {
+        match self {
+            HybridDecap::MlKem768(dk) => {
+                use ml_kem::KeyExport;
+                let ek = dk.encapsulation_key().to_bytes();
+                let mut out = vec![0u8; 1184];
+                out.copy_from_slice(ek.as_slice());
+                out
+            }
+            HybridDecap::Sntrup761(seed) => {
+                let (ek, _dk) = sntrup761::generate_key_from_seed(*seed);
+                ek.as_ref().to_vec()
+            }
+        }
+    }
+
+    fn decapsulate(&self, ct: &[u8]) -> Option<[u8; 32]> {
+        match self {
+            HybridDecap::MlKem768(dk) => {
+                crate::transport::kex::decapsulate_mlkem768(dk, ct)
+            }
+            HybridDecap::Sntrup761(seed) => {
+                let (_ek, dk) = sntrup761::generate_key_from_seed(*seed);
+                let ct = sntrup761::Ciphertext::try_from(ct).ok()?;
+                let ss = dk.decapsulate(&ct);
+                let mut out = [0u8; 32];
+                out.copy_from_slice(ss.as_ref());
+                Some(out)
+            }
+        }
+    }
 }
 
 impl KexContext {
@@ -68,6 +181,11 @@ impl KexContext {
             client_kexinit: None,
             server_kexinit: None,
             server_host_key: None,
+            client_kem_dk: None,
+            server_kem_ct: None,
+            server_kem_shared: None,
+            kem_client_pk: None,
+            server_f_raw: None,
         }
     }
 
@@ -147,13 +265,108 @@ impl KexContext {
                     Err(anyhow::anyhow!("Unknown ECDH algorithm"))
                 }
             }
+            protocol::KexAlgorithm::MlKem768X25519Sha256 |
+            protocol::KexAlgorithm::MlKem768Nistp256Sha256 => {
+                // ML-KEM-768 hybrid: client generates KEM keypair + classical keypair
+                let mut seed = [0u8; 64];
+                rng.fill_bytes(&mut seed);
+                let dk = ml_kem::DecapsulationKey::<ml_kem::MlKem768>::from_seed(
+                    hybrid_array::Array::from(seed),
+                );
+                let pk = HybridDecap::MlKem768(dk.clone()).pk_bytes();
+                let curve = self.algorithm.hybrid_curve().unwrap();
+                let keypair = EcdhKeyPair::generate(curve, rng);
+                self.client_ecdh_keypair = Some(keypair.clone());
+                self.client_kem_dk = Some(HybridDecap::MlKem768(dk));
+                let mut eph = pk;
+                eph.extend_from_slice(&keypair.encode_public_key());
+                self.client_ephemeral = Some(eph);
+                Ok(())
+            }
+            protocol::KexAlgorithm::Sntrup761X25519Sha512 => {
+                // sntrup761 hybrid: client generates KEM keypair + classical keypair
+                let mut seed = [0u8; 32];
+                rng.fill_bytes(&mut seed);
+                let (ek, _dk) = sntrup761::generate_key_from_seed(seed);
+                let curve = self.algorithm.hybrid_curve().unwrap();
+                let keypair = EcdhKeyPair::generate(curve, rng);
+                self.client_ecdh_keypair = Some(keypair.clone());
+                self.client_kem_dk = Some(HybridDecap::Sntrup761(seed));
+                let mut eph = ek.as_ref().to_vec();
+                eph.extend_from_slice(&keypair.encode_public_key());
+                self.client_ephemeral = Some(eph);
+                Ok(())
+            }
         }
+    }
+
+    /// Server-side classical half of a hybrid key exchange.
+    ///
+    /// For hybrids the server does NOT need a KEM keypair; its ephemeral blob is
+    /// assembled in compute_shared_secret once the client KEM pk is known.
+    pub fn generate_server_hybrid_classical(&mut self, rng: &mut impl RngCore) -> anyhow::Result<()> {
+        let curve = self.algorithm.hybrid_curve()
+            .ok_or_else(|| anyhow::anyhow!("Not a hybrid algorithm"))?;
+        let keypair = EcdhKeyPair::generate(curve, rng);
+        self.client_ecdh_keypair = Some(keypair.clone());
+        self.client_ephemeral = Some(keypair.encode_public_key());
+        Ok(())
     }
 
     /// Process server's key exchange message
     /// For DH algorithms, expects length-prefixed MPINT (f) from KEXDH_REPLY
     /// For ECDH algorithms, expects the encoded public key
+    /// For hybrid algorithms, expects length-prefixed Q_S = KEM ct || classical pk
     pub fn process_server_kex_init(&mut self, data: &[u8]) -> anyhow::Result<()> {
+        if self.algorithm.is_hybrid() {
+            // Q = KEM || classical, length-prefixed
+            if data.len() < 4 {
+                return Err(anyhow::anyhow!("Hybrid server key too short"));
+            }
+            let qs_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+            if data.len() < 4 + qs_len {
+                return Err(anyhow::anyhow!("Hybrid server key truncated: need {} bytes, have {}", qs_len, data.len() - 4));
+            }
+            let qs = &data[4..4 + qs_len];
+            let is_client = self.client_kem_dk.is_some();
+            let expected = if is_client {
+                self.algorithm.hybrid_server_ephemeral_len()
+            } else {
+                self.algorithm.hybrid_client_ephemeral_len()
+            };
+            if qs.len() != expected {
+                return Err(anyhow::anyhow!(
+                    "Hybrid key length {} != expected {} for {}",
+                    qs.len(), expected, self.algorithm.name()
+                ));
+            }
+            let ct_len = self.algorithm.hybrid_kem_ct_len();
+            let pk_len = self.algorithm.hybrid_kem_pk_len();
+
+            // validate classical half (decode public key via curve)
+            let curve = self.algorithm.hybrid_curve().unwrap();
+            let classical_offset = if is_client { ct_len } else { pk_len };
+            let classical_pub = qs[classical_offset..].to_vec();
+            let decoded = EcdhKeyPair::decode_public_key(curve, &classical_pub)
+                .map_err(|e| anyhow::anyhow!("Hybrid classical key decode failed: {}", e))?;
+            if curve == CurveType::Curve25519 && decoded.len() != 32 {
+                return Err(anyhow::anyhow!("Hybrid X25519 public key must be 32 bytes"));
+            }
+
+            if data.len() > 4 + qs_len {
+                // tolerate trailing bytes (signature follows in server case)
+                debug!("process_server_kex_init: {} trailing bytes ignored", data.len() - 4 - qs_len);
+            }
+            if is_client {
+                self.server_kem_ct = Some(qs[..ct_len].to_vec());
+                // Store length-prefixed Q_S for exchange hash
+                self.server_ephemeral = Some(data[..4 + qs_len].to_vec());
+            } else {
+                self.kem_client_pk = Some(qs[..pk_len].to_vec());
+            }
+            self.server_ecdh_public = Some(decoded);
+            return Ok(());
+        }
         // Check if this is an ECDH algorithm
         if let Some(curve) = self.get_curve_type() {
             // For ECDH, data starts with SSH string Q_S (length-prefixed public key)
@@ -266,6 +479,11 @@ impl KexContext {
                     return Err(anyhow::anyhow!("Missing ECDH keypair or server public key"));
                 }
             }
+            protocol::KexAlgorithm::MlKem768X25519Sha256 |
+            protocol::KexAlgorithm::MlKem768Nistp256Sha256 |
+            protocol::KexAlgorithm::Sntrup761X25519Sha512 => {
+                self.compute_shared_secret_hybrid()?;
+            }
         }
         
         // After computing shared secret, compute the session ID
@@ -276,6 +494,117 @@ impl KexContext {
         self.session_id = Some(session_id);
         
         Ok(())
+    }
+
+    /// Shared secret for hybrid (KEM + classical) key exchanges.
+    ///
+    /// Client side: decapsulate and combine.
+    /// Server side: encapsulate and combine.
+    fn compute_shared_secret_hybrid(&mut self) -> anyhow::Result<()> {
+        let ct_len = self.algorithm.hybrid_kem_ct_len();
+        if let Some(ref client_ct) = self.server_kem_ct.clone() {
+            // Client side: we already parsed the server's ciphertext
+            let dk = self.client_kem_dk.as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Hybrid client: missing KEM private key"))?;
+            let ss_kem = dk.decapsulate(client_ct)
+                .ok_or_else(|| anyhow::anyhow!("Hybrid: KEM decapsulation failed"))?;
+            let keypair = self.client_ecdh_keypair.as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Hybrid client: missing classical keypair"))?;
+            let classical_pub = self.server_ecdh_public.as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Hybrid client: missing server classical public key"))?;
+            if self.algorithm != protocol::KexAlgorithm::MlKem768Nistp256Sha256
+                && classical_pub.len() != 32
+            {
+                return Err(anyhow::anyhow!("Hybrid X25519 public key must be 32 bytes, got {}", classical_pub.len()));
+            }
+            let classical_ss = keypair.compute_shared_secret(classical_pub);
+            if self.algorithm != protocol::KexAlgorithm::MlKem768Nistp256Sha256 {
+                use subtle::ConstantTimeEq;
+                if bool::from(classical_ss.as_slice().ct_eq(&[0u8; 32])) {
+                    return Err(anyhow::anyhow!("Non-contributory X25519 shared secret"));
+                }
+            }
+            let mut buf = Vec::with_capacity(64);
+            buf.extend_from_slice(&ss_kem);
+            buf.extend_from_slice(&classical_ss);
+            let hash_algo = self.hybrid_hash_algorithm();
+            let hash = self.hybrid_hash(hash_algo, &buf)?;
+            self.shared_secret = Some(hash);
+            return Ok(());
+        }
+
+        // Server side: encapsulate with the client's KEM public key
+        let kem_pk = self.kem_client_pk.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Hybrid server: missing client KEM public key"))?;
+        let keypair = self.client_ecdh_keypair.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Hybrid server: missing classical keypair"))?;
+        let classical_pub = self.server_ecdh_public.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Hybrid server: missing client classical public key"))?;
+        let (ct, ss_kem) = match self.algorithm {
+            protocol::KexAlgorithm::MlKem768X25519Sha256 |
+            protocol::KexAlgorithm::MlKem768Nistp256Sha256 => {
+                let mut m = [0u8; 32];
+                rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut m);
+                encapsulate_mlkem768(kem_pk, &m)
+                    .ok_or_else(|| anyhow::anyhow!("ML-KEM-768 encapsulation failed"))?
+            }
+            protocol::KexAlgorithm::Sntrup761X25519Sha512 => {
+                let mut seed = [0u8; 32];
+                rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+                encapsulate_sntrup761(kem_pk, &seed)
+                    .ok_or_else(|| anyhow::anyhow!("sntrup761 encapsulation failed"))?
+            }
+            _ => unreachable!(),
+        };
+        if ct.len() != ct_len {
+            return Err(anyhow::anyhow!("Hybrid: ciphertext length {} != expected {}", ct.len(), ct_len));
+        }
+        let classical_ss = keypair.compute_shared_secret(classical_pub);
+        if self.algorithm != protocol::KexAlgorithm::MlKem768Nistp256Sha256 {
+            use subtle::ConstantTimeEq;
+            if bool::from(classical_ss.as_slice().ct_eq(&[0u8; 32])) {
+                return Err(anyhow::anyhow!("Non-contributory X25519 shared secret"));
+            }
+        }
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(&ss_kem);
+        buf.extend_from_slice(&classical_ss);
+        let hash_algo = self.hybrid_hash_algorithm();
+        let hash = self.hybrid_hash(hash_algo, &buf)?;
+        self.shared_secret = Some(hash);
+        self.server_kem_ct = Some(ct.clone());
+        self.server_kem_shared = Some(ss_kem);
+        // f = ct || classical_pub (raw); also store as length-prefixed for the hash
+        let mut f = ct;
+        f.extend_from_slice(&keypair.encode_public_key());
+        let mut f_lp = Vec::with_capacity(4 + f.len());
+        f_lp.extend_from_slice(&(f.len() as u32).to_be_bytes());
+        f_lp.extend_from_slice(&f);
+        self.server_ephemeral = Some(f_lp);
+        self.server_f_raw = Some(f);
+        Ok(())
+    }
+
+    fn hybrid_hash_algorithm(&self) -> &'static str {
+        match self.algorithm {
+            protocol::KexAlgorithm::Sntrup761X25519Sha512 => "sha512",
+            _ => "sha256",
+        }
+    }
+
+    fn hybrid_hash(&self, algo: &str, buf: &[u8]) -> anyhow::Result<Vec<u8>> {
+        match algo {
+            "sha512" => {
+                let mut h = Sha512::new();
+                h.update(buf);
+                Ok(h.finalize().to_vec())
+            }
+            _ => {
+                let mut h = Sha256::new();
+                h.update(buf);
+                Ok(h.finalize().to_vec())
+            }
+        }
     }
 
     /// Compute the exchange hash (H) and set it as session ID
@@ -319,7 +648,17 @@ impl KexContext {
             }
             protocol::KexAlgorithm::EcdhSha2Nistp521 => {
                 // SHA-512 for p521
-                use sha2::Sha512;
+                let mut hasher = Sha512::new();
+                self.update_session_hash(&mut hasher)?;
+                Ok(hasher.finalize().to_vec())
+            }
+            protocol::KexAlgorithm::MlKem768X25519Sha256 |
+            protocol::KexAlgorithm::MlKem768Nistp256Sha256 => {
+                let mut hasher = Sha256::new();
+                self.update_session_hash(&mut hasher)?;
+                Ok(hasher.finalize().to_vec())
+            }
+            protocol::KexAlgorithm::Sntrup761X25519Sha512 => {
                 let mut hasher = Sha512::new();
                 self.update_session_hash(&mut hasher)?;
                 Ok(hasher.finalize().to_vec())
@@ -367,9 +706,14 @@ impl KexContext {
             input.extend_from_slice(es); // already length-prefixed
         }
         if let Some(ref ss) = self.shared_secret {
-            let biguint = num_bigint::BigUint::from_bytes_be(ss);
-            let mpint = crate::crypto::dh::Mpint::encode_length_prefixed(&biguint);
-            input.extend_from_slice(&mpint);
+            if self.algorithm.is_hybrid() {
+                // PQ/T hybrid: K is an SSH string, not an mpint
+                input.extend_from_slice(&ssh_string(ss));
+            } else {
+                let biguint = num_bigint::BigUint::from_bytes_be(ss);
+                let mpint = crate::crypto::dh::Mpint::encode_length_prefixed(&biguint);
+                input.extend_from_slice(&mpint);
+            }
         } else {
             return Err(anyhow::anyhow!("Shared secret not computed"));
         }
@@ -411,9 +755,16 @@ impl KexContext {
             hasher.update(es);
         }
         if let Some(ref ss) = self.shared_secret {
-            let biguint = num_bigint::BigUint::from_bytes_be(ss);
-            let mpint = crate::crypto::dh::Mpint::encode_length_prefixed(&biguint);
-            hasher.update(&mpint);
+            if self.algorithm.is_hybrid() {
+                let mut buf = Vec::with_capacity(4 + ss.len());
+                buf.extend_from_slice(&(ss.len() as u32).to_be_bytes());
+                buf.extend_from_slice(ss);
+                hasher.update(&buf);
+            } else {
+                let biguint = num_bigint::BigUint::from_bytes_be(ss);
+                let mpint = crate::crypto::dh::Mpint::encode_length_prefixed(&biguint);
+                hasher.update(&mpint);
+            }
         } else {
             return Err(anyhow::anyhow!("Shared secret not computed"));
         }
@@ -494,7 +845,8 @@ impl KexContext {
                 protocol::KexAlgorithm::DiffieHellmanGroup1Sha1 |
                 protocol::KexAlgorithm::DiffieHellmanGroup14Sha1 => kdf::HashAlgorithm::Sha1,
                 protocol::KexAlgorithm::EcdhSha2Nistp384 => kdf::HashAlgorithm::Sha384,
-                protocol::KexAlgorithm::EcdhSha2Nistp521 => kdf::HashAlgorithm::Sha512,
+                protocol::KexAlgorithm::EcdhSha2Nistp521 |
+                protocol::KexAlgorithm::Sntrup761X25519Sha512 => kdf::HashAlgorithm::Sha512,
                 _ => kdf::HashAlgorithm::Sha256,
             };
             
@@ -1533,5 +1885,289 @@ mod tests {
 
         // DH Group14 SHA-1 -> 20 byte hash
         assert_eq!(ctx.session_id.as_ref().unwrap().len(), 20);
+    }
+}
+#[cfg(test)]
+mod pq_tests {
+    use super::*;
+    use rand::rngs::OsRng;
+    use sha2::{Digest, Sha256, Sha512};
+
+    // --- Positive control: ML-KEM-768 KAT (crate example: ML-KEM-768-seed.priv) ---
+    // Decoded 64-byte seed 000102..3e3f; encapsulation key = 1184 bytes.
+    #[test]
+    fn mlkem768_known_answer() {
+        let seed = [
+            0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+            0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f,
+            0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,0x29,0x2a,0x2b,0x2c,0x2d,0x2e,0x2f,
+            0x30,0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f,
+        ];
+        let dk = ml_kem::DecapsulationKey::<ml_kem::MlKem768>::from_seed(
+            hybrid_array::Array::from(seed),
+        );
+        use ml_kem::KeyExport;
+        let ek = dk.encapsulation_key().to_bytes();
+        assert_eq!(ek.len(), 1184);
+        let mut h = Sha256::new();
+        h.update(ek.as_slice());
+        let got = hex_encode(h.finalize());
+        // sha256 of the 1184-byte ML-KEM-768 public key (crate's own example data)
+        assert_eq!(
+            got,
+            "0b7934c83125c788995e2ba6bd761e33046b3e40571be53e023309a29f398cc9"
+        );
+    }
+
+    fn hex_encode(b: impl AsRef<[u8]>) -> String {
+        let mut s = String::new();
+        for x in b.as_ref() { s.push_str(&format!("{:02x}", x)); }
+        s
+    }
+
+    // --- Positive control: sntrup761 KAT (draft-ietf-sshm-ntruprime-ssh KAT data) ---
+    // The kat0_* files shipped with sntrup761-0.4.0 (outside source test data).
+    #[test]
+    fn sntrup761_kat0_decapsulation() {
+        // KAT0 shared secret check via crate API (same crate our kex uses)
+        let ct_hex = std::fs::read_to_string(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../ref/crates/sntrup761-0.4.0/tests/data/kat0_ct.hex"),
+        ).expect("kat0_ct.hex");
+        let sk_hex = std::fs::read_to_string(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../ref/crates/sntrup761-0.4.0/tests/data/kat0_sk.hex"),
+        ).expect("kat0_sk.hex");
+        let ss_hex = std::fs::read_to_string(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../ref/crates/sntrup761-0.4.0/tests/data/kat0_ss.hex"),
+        ).expect("kat0_ss.hex");
+        let ct = sntrup761::Ciphertext::try_from(hex_decode(ct_hex.trim()).as_slice()).unwrap();
+        let sk = sntrup761::DecapsulationKey::try_from(hex_decode(sk_hex.trim()).as_slice()).unwrap();
+        let ss = sk.decapsulate(&ct);
+        assert_eq!(ss.as_ref().to_vec(), hex_decode(ss_hex.trim()));
+    }
+
+    fn hex_decode(s: &str) -> Vec<u8> {
+        s.as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap()).collect()
+    }
+
+    // --- Positive control: draft Appendix A K encoding ---
+    // Given the fixed KEM shared secret (2c0c5a36..) and ECDH shared secret
+    // (9b737d41..) from the draft, K = SHA-512(kem||x25519) must reproduce the
+    // appendix's "encoded shared secret" byte for byte.
+    const APP_KEM_SS: &str = "2c0c5a36e67770b4d8ab389a92963acd1082383640be2d660802b817cfebb9be";
+    const APP_X25519_SS: &str = "9b737d41d6cfbb1256c58cad0a6ae2c9bf84a90a7291eb52e4c181c8d2447b56";
+    const APP_ENCODED_K: &str = "00000040425458446f22756304ded75a1f23fef9b18b36ebe0e6e260c3001263b0183f424907e6d822b3b76c6c3837b5b41fb0d07635c757e65efbefcb5bc38a1a15a96d";
+
+    #[test]
+    fn sntrup761_appendix_encoded_k() {
+        let kem = hex_decode(APP_KEM_SS);
+        let classical = hex_decode(APP_X25519_SS);
+        let mut buf = kem.clone();
+        buf.extend_from_slice(&classical);
+        assert_eq!(buf.len(), 64);
+        let mut hasher = Sha512::new();
+        hasher.update(&buf);
+        let k = hasher.finalize();
+        assert_eq!(k.len(), 64);
+        let mut encoded = Vec::new();
+        encoded.extend_from_slice(&(k.len() as u32).to_be_bytes());
+        encoded.extend_from_slice(&k);
+        assert_eq!(hex_encode(&encoded), APP_ENCODED_K);
+    }
+
+    // --- Positive control: ML-KEM K string encoding (32B key) ---
+    #[test]
+    fn mlkem768_encoded_k_is_string() {
+        let kem = [0x2cu8; 32];
+        let classical = [0x9bu8; 32];
+        let mut buf = kem.to_vec();
+        buf.extend_from_slice(&classical);
+        let mut hasher = Sha256::new();
+        hasher.update(&buf);
+        let k = hasher.finalize();
+        assert_eq!(k.len(), 32);
+        let mut encoded = Vec::new();
+        encoded.extend_from_slice(&(k.len() as u32).to_be_bytes());
+        encoded.extend_from_slice(&k);
+        assert_eq!(encoded.len(), 36);
+        assert_eq!(&encoded[..4], &[0, 0, 0, 32]);
+        assert_eq!(&encoded[4..], &k[..]);
+    }
+
+    // --- Full ayssh<->ayssh round trips (client ctx vs server ctx) ---
+
+    fn hybrid_round_trip(algorithm: protocol::KexAlgorithm) {
+        let mut client_ctx = KexContext::new(algorithm);
+        client_ctx.generate_client_key(&mut OsRng).unwrap();
+        let e = client_ctx.client_ephemeral.clone().unwrap();
+
+        let mut server_ctx = KexContext::new(algorithm);
+        server_ctx.generate_server_hybrid_classical(&mut OsRng).unwrap();
+        let mut e_lp = Vec::new();
+        e_lp.extend_from_slice(&(e.len() as u32).to_be_bytes());
+        e_lp.extend_from_slice(&e);
+        server_ctx.process_server_kex_init(&e_lp).unwrap();
+        server_ctx.client_ephemeral = Some(e);
+        server_ctx.server_ephemeral = None;
+        server_ctx.set_exchange_info(b"VC", b"VS", b"IC", b"IS");
+        server_ctx.set_server_host_key(b"HK");
+        server_ctx.compute_shared_secret().unwrap();
+
+        let f = server_ctx.server_f_raw.clone().unwrap();
+        let mut f_lp = Vec::new();
+        f_lp.extend_from_slice(&(f.len() as u32).to_be_bytes());
+        f_lp.extend_from_slice(&f);
+        client_ctx.process_server_kex_init(&f_lp).unwrap();
+        client_ctx.set_exchange_info(b"VC", b"VS", b"IC", b"IS");
+        client_ctx.set_server_host_key(b"HK");
+        client_ctx.compute_shared_secret().unwrap();
+
+        assert_eq!(
+            client_ctx.shared_secret, server_ctx.shared_secret,
+            "shared secrets must match"
+        );
+        assert_eq!(
+            client_ctx.session_id, server_ctx.session_id,
+            "session hashes must match"
+        );
+        // K must be a string, not an mpint: its length must be 4 + hash_len
+        let expected_k_len = match algorithm {
+            protocol::KexAlgorithm::Sntrup761X25519Sha512 => 4 + 64,
+            _ => 4 + 32,
+        };
+        assert_eq!(client_ctx.shared_secret.as_ref().unwrap().len(), expected_k_len - 4);
+    }
+
+    #[test]
+    fn test_mlkem768_x25519_roundtrip() {
+        hybrid_round_trip(protocol::KexAlgorithm::MlKem768X25519Sha256);
+    }
+
+    #[test]
+    fn test_mlkem768_nistp256_roundtrip() {
+        hybrid_round_trip(protocol::KexAlgorithm::MlKem768Nistp256Sha256);
+    }
+
+    #[test]
+    fn test_sntrup761_roundtrip() {
+        hybrid_round_trip(protocol::KexAlgorithm::Sntrup761X25519Sha512);
+    }
+
+    #[test]
+    fn test_mlkem768_exchange_input_is_string_not_mpint() {
+        // build_hash_input must encode shared_secret as ssh string for hybrids
+        let mut ctx = KexContext::new(protocol::KexAlgorithm::MlKem768X25519Sha256);
+        ctx.generate_client_key(&mut OsRng).unwrap();
+        ctx.shared_secret = Some(vec![0xAA; 32]);
+        ctx.server_ephemeral = Some(vec![0u8; 1120]); // dummy padded blob
+        ctx.set_exchange_info(b"VC", b"VS", b"IC", b"IS");
+        ctx.set_server_host_key(b"HK");
+        // The string encoding must appear directly in the hash input
+        let input = ctx.build_hash_input().unwrap();
+        assert!(input.windows(4).any(|w| w == &[0, 0, 0, 32]));
+        assert!(input.windows(32).any(|w| w == &[0xAA; 32]));
+    }
+
+    // --- Negative tests ---
+
+    #[test]
+    fn test_hybrid_corrupted_ciphertext_changes_secret() {
+        // Honest client+server generate e/f; corrupt the ct before the client decaps
+        let mut client_ctx = KexContext::new(protocol::KexAlgorithm::MlKem768X25519Sha256);
+        client_ctx.generate_client_key(&mut OsRng).unwrap();
+        let e = client_ctx.client_ephemeral.clone().unwrap();
+
+        let mut server_ctx = KexContext::new(protocol::KexAlgorithm::MlKem768X25519Sha256);
+        server_ctx.generate_server_hybrid_classical(&mut OsRng).unwrap();
+        let mut e_lp = Vec::new();
+        e_lp.extend_from_slice(&(e.len() as u32).to_be_bytes());
+        e_lp.extend_from_slice(&e);
+        server_ctx.process_server_kex_init(&e_lp).unwrap();
+        server_ctx.set_exchange_info(b"VC", b"VS", b"IC", b"IS");
+        server_ctx.set_server_host_key(b"HK");
+        server_ctx.compute_shared_secret().unwrap();
+
+        let mut f = server_ctx.server_f_raw.clone().unwrap();
+        // flip a byte inside the ciphertext half
+        f[0] ^= 0xFF;
+        let mut f_lp = Vec::new();
+        f_lp.extend_from_slice(&(f.len() as u32).to_be_bytes());
+        f_lp.extend_from_slice(&f);
+        client_ctx.process_server_kex_init(&f_lp).unwrap();
+        client_ctx.set_exchange_info(b"VC", b"VS", b"IC", b"IS");
+        client_ctx.set_server_host_key(b"HK");
+        client_ctx.compute_shared_secret().unwrap();
+
+        assert_ne!(
+            client_ctx.shared_secret, server_ctx.shared_secret,
+            "corrupted ciphertext must produce a different shared secret"
+        );
+    }
+
+    #[test]
+    fn test_hybrid_truncated_client_blob_errors() {
+        let mut ctx = KexContext::new(protocol::KexAlgorithm::MlKem768X25519Sha256);
+        ctx.generate_server_hybrid_classical(&mut OsRng).unwrap();
+        let e = vec![0xAA; 10]; // truncated garbage
+        let mut e_lp = Vec::new();
+        e_lp.extend_from_slice(&(e.len() as u32).to_be_bytes());
+        e_lp.extend_from_slice(&e);
+        let err = ctx.process_server_kex_init(&e_lp).unwrap_err();
+        assert!(err.to_string().contains("length") || err.to_string().contains("short"));
+    }
+
+    #[test]
+    fn test_hybrid_truncated_server_blob_errors() {
+        let mut ctx = KexContext::new(protocol::KexAlgorithm::Sntrup761X25519Sha512);
+        ctx.generate_client_key(&mut OsRng).unwrap();
+        let e = vec![0xAA; 17]; // truncated garbage
+        let mut e_lp = Vec::new();
+        e_lp.extend_from_slice(&(e.len() as u32).to_be_bytes());
+        e_lp.extend_from_slice(&e);
+        let err = ctx.process_server_kex_init(&e_lp).unwrap_err();
+        assert!(err.to_string().contains("length") || err.to_string().contains("short"));
+    }
+
+    #[test]
+    fn test_hybrid_bad_classical_key_errors() {
+        // Client e with KEM pk + invalid classical key
+        let mut ctx = KexContext::new(protocol::KexAlgorithm::MlKem768X25519Sha256);
+        ctx.generate_server_hybrid_classical(&mut OsRng).unwrap();
+
+        let mut kem_pk = [0u8; 1184];
+        // Random-looking KEM pk; decode is only of classical part below
+        let mut e = kem_pk.to_vec();
+        e.extend_from_slice(&[0xAA; 31]); // too short for X25519 (32 needed)
+        let mut e_lp = Vec::new();
+        e_lp.extend_from_slice(&(e.len() as u32).to_be_bytes());
+        e_lp.extend_from_slice(&e);
+        let err = ctx.process_server_kex_init(&e_lp).unwrap_err();
+        assert!(err.to_string().contains("length") || err.to_string().contains("decode") || err.to_string().contains("short"));
+    }
+
+    #[test]
+    fn test_mlkem768nistp256_bad_classical_key_errors() {
+        let mut ctx = KexContext::new(protocol::KexAlgorithm::MlKem768Nistp256Sha256);
+        ctx.generate_server_hybrid_classical(&mut OsRng).unwrap();
+
+        let kem_pk = vec![0u8; 1184];
+        let mut e = kem_pk;
+        e.extend_from_slice(&[0u8; 10]); // not 65 bytes -> length error
+        let mut e_lp = Vec::new();
+        e_lp.extend_from_slice(&(e.len() as u32).to_be_bytes());
+        e_lp.extend_from_slice(&e);
+        let err = ctx.process_server_kex_init(&e_lp).unwrap_err();
+        assert!(err.to_string().contains("length") || err.to_string().contains("decode"));
+    }
+
+    #[test]
+    fn test_hybrid_zero_classical_secret_rejected() {
+        // Client generated but server classical public is all zeros -> compute fails
+        let mut client_ctx = KexContext::new(protocol::KexAlgorithm::MlKem768X25519Sha256);
+        client_ctx.generate_client_key(&mut OsRng).unwrap();
+        client_ctx.server_ecdh_public = Some(vec![0u8; 32]);
+        // Need server_kem_ct set so we take the client path
+        client_ctx.server_kem_ct = Some(vec![0u8; 1088]);
+        let err = client_ctx.compute_shared_secret().unwrap_err();
+        assert!(err.to_string().contains("Non-contributory") || err.to_string().contains("decap"));
     }
 }

@@ -680,7 +680,7 @@ fn test_rsa_auth_against_real_sshd() {
         format!(
             "Port {}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\n\
              PubkeyAuthentication yes\nPasswordAuthentication no\n\
-             KbdInteractiveAuthentication no\nStrictModes no\nPidFile {}\nLogLevel ERROR\n",
+             KbdInteractiveAuthentication no\nStrictModes no\nPidFile {}\nLogLevel DEBUG3\n",
             port,
             host_key_path.display(),
             auth_keys_path.display(),
@@ -2166,6 +2166,7 @@ fn test_mldsa87_host_key_verified_against_real_sshd() {
                 .handshake_with_verifier(&verifier)
                 .await
                 .expect("Handshake with mldsa87 host key must succeed");
+            eprintln!("[mldsa87] negotiated cipher: {}", transport.handshake_state().enc_c2s.as_deref().unwrap_or("?"));
             assert!(transport.session_id().is_some());
         });
         eprintln!("[mldsa87] Host key verified, handshake OK");
@@ -2216,6 +2217,7 @@ fn test_mldsa87_auth_and_exec_against_real_sshd() {
             transport.send_service_request("ssh-userauth").await.unwrap();
             transport.recv_service_accept().await.unwrap();
 
+            eprintln!("[mldsa87] negotiated cipher2: {}", transport.handshake_state().enc_c2s.as_deref().unwrap_or("?"));
             let key_data = std::fs::read(&user_key_path).unwrap();
             let mut auth = ayssh::auth::Authenticator::new(&mut transport, current_user)
                 .with_private_key(key_data);
@@ -2347,4 +2349,274 @@ fn test_mldsa87_negative_auth_against_real_sshd() {
         eprintln!("[mldsa87] negative: auth rejected as expected");
         Ok(())
     });
+}
+
+// ================================================================================
+// PQ hybrid kex interop (mlkem768x25519-sha256, sntrup761x25519-sha512 both names,
+// mlkem768nistp256-sha256)
+// ================================================================================
+
+/// Check whether the sshd's supported key exchange algorithms include `kex`.
+fn pq_kex_supported(kex: &str) -> bool {
+    let Some(ssh) = find_ssh_binary() else { return false };
+    let output = Command::new(ssh).args(["-Q", "kex"]).output();
+    match output {
+        Ok(o) if o.status.success() => {
+            let s = String::from_utf8_lossy(&o.stdout);
+            s.lines().map(|l| l.trim()).any(|l| l == kex)
+        }
+        _ => false,
+    }
+}
+
+/// Find a free port in the lane-allowed range 22400-22499.
+fn find_pq_free_port() -> u16 {
+    let pid = std::process::id();
+    for attempt in 0..100u16 {
+        let candidate = 22400 + ((pid as u16 + attempt) % 100);
+        if std::net::TcpListener::bind(format!("127.0.0.1:{}", candidate)).is_ok() {
+            return candidate;
+        }
+    }
+    panic!("no free port in 22400-22499");
+}
+
+/// Result of a started kex-only sshd.
+struct PqSshd {
+    child: Child,
+    port: u16,
+    log: std::fs::File,
+    _tmpdir: tempfile::TempDir,
+}
+
+impl Drop for PqSshd {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl PqSshd {
+    fn capture_log(&mut self) -> String {
+        use std::io::{Read, Seek};
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = self.log.rewind();
+        let mut log = String::new();
+        let _ = self.log.read_to_string(&mut log);
+        log
+    }
+}
+
+/// Start an sshd whose only KexAlgorithms is `kex`, ed25519 host key,
+/// authorized_keys = test ed25519 key.
+fn start_pq_only_sshd(kex: &str) -> Result<PqSshd, String> {
+    let sshd_path = find_sshd().ok_or("sshd not found")?;
+    let keygen = find_ssh_keygen().ok_or("ssh-keygen not found")?;
+    let tmpdir = tempfile::TempDir::new().map_err(|e| format!("tmpdir: {}", e))?;
+    let tmppath = tmpdir.path();
+
+    let host_key_path = tmppath.join("host_key");
+    let status = Command::new(&keygen)
+        .args(["-t", "ed25519", "-f"])
+        .arg(&host_key_path)
+        .args(["-C", "test-key", "-N", "", "-q"])
+        .status()
+        .map_err(|e| format!("ssh-keygen: {}", e))?;
+    if !status.success() {
+        return Err("ssh-keygen ed25519 host key failed".to_string());
+    }
+
+    let auth_keys_path = tmppath.join("authorized_keys");
+    let test_pubkey = std::fs::read_to_string("tests/keys/test_ed25519.pub")
+        .map_err(|e| format!("read test pubkey: {}", e))?;
+    std::fs::write(&auth_keys_path, &test_pubkey)
+        .map_err(|e| format!("write authorized_keys: {}", e))?;
+
+    let port = find_pq_free_port();
+    let config_path = tmppath.join("sshd_config");
+    let pid_path = tmppath.join("sshd.pid");
+    std::fs::write(
+        &config_path,
+        format!(
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {host_key}\nKexAlgorithms {kex}\nAuthorizedKeysFile {auth_keys}\nPubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nStrictModes no\nPidFile {pid}\nLogLevel DEBUG3\n",
+            port = port,
+            host_key = host_key_path.display(),
+            kex = kex,
+            auth_keys = auth_keys_path.display(),
+            pid = pid_path.display(),
+        ),
+    )
+    .map_err(|e| format!("write config: {}", e))?;
+
+    let log = tempfile::tempfile().map_err(|e| format!("create sshd log: {}", e))?;
+    let child = Command::new(&sshd_path)
+        .args(["-D", "-e", "-f"])
+        .arg(&config_path)
+        .stderr(log.try_clone().map_err(|e| format!("clone sshd log: {}", e))?)
+        .spawn()
+        .map_err(|e| format!("spawn sshd: {}", e))?;
+
+    let start = std::time::Instant::now();
+    loop {
+        if start.elapsed() > Duration::from_secs(5) {
+            return Err("sshd didn't start within 5 seconds".to_string());
+        }
+        if std::net::TcpStream::connect(format!("127.0.0.1:{}", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    Ok(PqSshd { child, port, log, _tmpdir: tmpdir })
+}
+
+/// Run an ayssh-client interop test against an sshd whose only kex is `kex`:
+/// connects, asserts the negotiated kex name, authenticates with the test
+/// ed25519 key and runs `echo INTEROP-OK`.
+fn with_pq_sshd(kex: &str, f: impl FnOnce() -> Result<(), String>) {
+    let _ = ayssh::init_logging();
+    skip_if_no_sshd!();
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    if !pq_kex_supported(kex) {
+        if std::env::var("AYSSH_REQUIRE_PQ_INTEROP").map(|v| v == "1").unwrap_or(false) {
+            panic!("kex {} missing from sshd (AYSSH_REQUIRE_PQ_INTEROP=1)", kex);
+        }
+        eprintln!("SKIPPED: {} not supported by sshd", kex);
+        return;
+    }
+    if let Err(msg) = f() {
+        panic!("PQ kex interop failed ({}): {}", kex, msg);
+    }
+}
+
+fn pq_kex_client_run(kex: &str) -> Result<(), String> {
+    let mut sshd = start_pq_only_sshd(kex)?;
+    eprintln!("[pq kex] sshd running on port {}", sshd.port);
+
+    let current_user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "test".to_string());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let result: Result<(), String> = rt.block_on(async {
+        let stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", sshd.port))
+            .await
+            .map_err(|e| format!("connect: {}", e))?;
+        let mut transport = ayssh::transport::Transport::new(stream);
+        transport.set_preferred_kex(kex);
+        transport.handshake().await.map_err(|e| format!("handshake: {}", e))?;
+        assert_eq!(transport.negotiated_kex(), Some(kex), "negotiated kex must be {}", kex);
+        eprintln!("[pq kex] negotiated cipher: {}", transport.handshake_state().enc_c2s.as_deref().unwrap_or("?"));
+        eprintln!("[pq kex] session_id: {:?}", transport.session_id());
+
+        transport.send_service_request("ssh-userauth").await.map_err(|e| format!("service req: {}", e))?;
+        transport.recv_service_accept().await.map_err(|e| format!("service accept: {}", e))?;
+
+        let key_data = std::fs::read("tests/keys/test_ed25519").map_err(|e| format!("key read: {}", e))?;
+        let mut auth = ayssh::auth::Authenticator::new(&mut transport, current_user)
+            .with_private_key(key_data);
+        auth.available_methods.insert("publickey".to_string());
+        let result = auth.authenticate().await.map_err(|e| format!("auth: {}", e))?;
+        assert!(matches!(result, ayssh::auth::AuthenticationResult::Success), "pubkey auth should succeed, got {:?}", result);
+
+        let session = ayssh::session::Session::open(&mut transport).await.map_err(|e| format!("session: {}", e))?;
+        let ch = session.remote_channel_id();
+        let mut req = bytes::BytesMut::new();
+        req.put_u8(98);
+        req.put_u32(ch);
+        let req_type = b"exec";
+        req.put_u32(req_type.len() as u32);
+        req.put_slice(req_type);
+        req.put_u8(1);
+        let command = b"echo INTEROP-OK";
+        req.put_u32(command.len() as u32);
+        req.put_slice(command);
+        transport.send_message(&req).await.map_err(|e| format!("send req: {}", e))?;
+        let mut output = String::new();
+        for _ in 0..20 {
+            let msg = transport.recv_message().await.map_err(|e| format!("recv: {}", e))?;
+            if msg.is_empty() { continue; }
+            match msg[0] {
+                94 => {
+                    let data_len = u32::from_be_bytes([msg[5], msg[6], msg[7], msg[8]]) as usize;
+                    let text = std::str::from_utf8(&msg[9..9 + data_len]).unwrap_or("");
+                    output.push_str(text);
+                }
+                _ => continue,
+            }
+            if output.contains("INTEROP-OK") { break; }
+        }
+        eprintln!("[pq kex] output: {:?}", output.trim());
+        assert!(output.contains("INTEROP-OK"), "expected INTEROP-OK, got {:?}", output);
+        Ok::<(), String>(())
+    });
+    match result {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let log = sshd.capture_log();
+            eprintln!("[pq kex] failing kex: {}", kex);
+            eprintln!("[pq kex] sshd log:\n{}", log);
+            Err(e)
+        }
+    }
+}
+
+#[test]
+fn test_mlkem768_x25519_against_real_sshd() {
+    with_pq_sshd("mlkem768x25519-sha256", || pq_kex_client_run("mlkem768x25519-sha256"));
+}
+
+#[test]
+fn test_sntrup761_x25519_against_real_sshd() {
+    with_pq_sshd("sntrup761x25519-sha512", || pq_kex_client_run("sntrup761x25519-sha512"));
+}
+
+#[test]
+fn test_sntrup761_alias_against_real_sshd() {
+    with_pq_sshd("sntrup761x25519-sha512@openssh.com", || pq_kex_client_run("sntrup761x25519-sha512@openssh.com"));
+}
+
+#[test]
+fn test_mlkem768_nistp256_against_real_sshd() {
+    with_pq_sshd("mlkem768nistp256-sha256", || pq_kex_client_run("mlkem768nistp256-sha256"));
+}
+
+/// Negative: an sshd offering only a kex ayssh does not support must fail
+/// cleanly with a negotiation error.
+#[test]
+fn test_unsupported_kex_fails_cleanly_against_real_sshd() {
+    skip_if_no_sshd!();
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let kex = "diffie-hellman-group-exchange-sha1";
+    if !pq_kex_supported(kex) {
+        if std::env::var("AYSSH_REQUIRE_PQ_INTEROP").map(|v| v == "1").unwrap_or(false) {
+            panic!("kex {} missing from sshd", kex);
+        }
+        eprintln!("SKIPPED: {} not supported by sshd", kex);
+        return;
+    }
+    let sshd = start_pq_only_sshd(kex).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let result = rt.block_on(async {
+        let stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", sshd.port)).await?;
+        let mut transport = ayssh::transport::Transport::new(stream);
+        transport.set_preferred_kex("curve25519-sha256");
+        transport.handshake().await
+    });
+    let err = result.expect_err("handshake against unsupported kex must fail");
+    let msg = err.to_string();
+    eprintln!("[pq kex] negative error: {}", msg);
+    assert!(
+        msg.contains("kex") || msg.contains("KEX") || msg.contains("algorithm") || msg.contains("negotiate"),
+        "error should mention kex/negotiation: {}",
+        msg
+    );
 }

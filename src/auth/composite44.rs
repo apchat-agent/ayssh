@@ -1,0 +1,264 @@
+//! Composite ML-DSA-44 / Ed25519 signature scheme (ssh-mldsa44-ed25519)
+//!
+//! Implements draft-ietf-sshm-composite-sigs-01 (adapted for Ed25519):
+//! - M' = "CompositeAlgorithmSignatures2025" || Label || u8(len(ctx)) || ctx || SHA512(M)
+//!   with ctx = "" in the SSH protocol (context material = Label used as ML-DSA ctx),
+//! - mldsa_sig = ML-DSA-44.Sign(sk, M', ctx = Label)
+//! - sig = mldsa_sig(2420) || ed25519_sig(64)  (no mpints)
+
+use crate::error::SshError;
+use bytes::{Buf, BufMut, BytesMut};
+use ml_dsa::{Keypair, MlDsa44, SigningKey, VerifyingKey};
+use sha2::{Digest, Sha512};
+
+/// SSH wire algorithm name
+pub const SSH_ALGORITHM: &str = "ssh-mldsa44-ed25519";
+/// Algorithm label used both as M' label and as ML-DSA context
+pub const LABEL: &[u8] = b"COMPSIG-MLDSA44-Ed25519-SHA512";
+const PREFIX: &[u8] = b"CompositeAlgorithmSignatures2025";
+/// ML-DSA-44 public key size (FIPS 204)
+pub const MLDSA44_PUBLICKEY_LEN: usize = 1312;
+/// ML-DSA-44 signature size
+pub const MLDSA44_SIG_LEN: usize = 2420;
+/// Ed25519 public key size
+pub const ED25519_PUB_LEN: usize = 32;
+/// Total public blob content size
+pub const PK_LEN: usize = MLDSA44_PUBLICKEY_LEN + ED25519_PUB_LEN; // 1344
+/// Ed25519 signature size
+pub const ED25519_SIG_LEN: usize = 64;
+/// Total signature blob size
+pub const SIG_LEN: usize = MLDSA44_SIG_LEN + ED25519_SIG_LEN; // 2484
+
+/// Composite private key material: 32-byte ML-DSA seed + 32-byte Ed25519 seed
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Composite44Key {
+    pub seed: [u8; 32],
+    pub ed25519_seed: [u8; 32],
+}
+
+impl Composite44Key {
+    pub fn new(seed: [u8; 32], ed25519_seed: [u8; 32]) -> Self {
+        Self { seed, ed25519_seed }
+    }
+
+    /// ML-DSA-44 public key derived from the seed
+    pub fn mldsa_public_key(&self) -> [u8; MLDSA44_PUBLICKEY_LEN] {
+        let sk = SigningKey::<MlDsa44>::from_seed(&hybrid_array::Array::from(self.seed));
+        let vk = sk.verifying_key();
+        let enc = vk.encode();
+        let mut out = [0u8; MLDSA44_PUBLICKEY_LEN];
+        out.copy_from_slice(enc.as_slice());
+        out
+    }
+
+    /// Ed25519 public key derived from the seed
+    pub fn ed25519_public_key(&self) -> [u8; ED25519_PUB_LEN] {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&self.ed25519_seed);
+        sk.verifying_key().to_bytes()
+    }
+
+    /// SSH public-key blob: string(algo) || string(mldsa_pk || ed25519_pk)
+    pub fn ssh_public_key_blob(&self) -> Vec<u8> {
+        let mldsa_pk = self.mldsa_public_key();
+        let ed_pk = self.ed25519_public_key();
+        let mut inner = Vec::with_capacity(PK_LEN);
+        inner.extend_from_slice(&mldsa_pk);
+        inner.extend_from_slice(&ed_pk);
+        let mut blob = BytesMut::new();
+        blob.put_u32(SSH_ALGORITHM.len() as u32);
+        blob.put_slice(SSH_ALGORITHM.as_bytes());
+        blob.put_u32(inner.len() as u32);
+        blob.put_slice(&inner);
+        blob.to_vec()
+    }
+}
+
+/// Serialize a composite private key body (seed || ed25519_seed)
+pub fn serialize_private_body(key: &Composite44Key) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&key.seed);
+    out.extend_from_slice(&key.ed25519_seed);
+    out
+}
+
+/// M' construction per draft section 4.2.2
+pub fn m_prime(msg: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(PREFIX.len() + LABEL.len() + 1 + 64);
+    v.extend_from_slice(PREFIX);
+    v.extend_from_slice(LABEL);
+    v.push(0);
+    let hash = Sha512::digest(msg);
+    v.extend_from_slice(&hash);
+    v
+}
+
+/// Encode a composite signature blob (mldsa_sig(2420) || ed25519_sig(64))
+pub fn sign(key: &Composite44Key, msg: &[u8]) -> Result<Vec<u8>, SshError> {
+    let m = m_prime(msg);
+
+    // ML-DSA-44 half (context = Label)
+    let sk = SigningKey::<MlDsa44>::from_seed(&hybrid_array::Array::from(key.seed));
+    let sig = sk
+        .expanded_key()
+        .sign_deterministic(&m, LABEL)
+        .map_err(|e| SshError::CryptoError(format!("ML-DSA-44 signing failed: {}", e)))?;
+    let enc = sig.encode();
+
+    // Ed25519 half (SHA-512 over M' per draft)
+    let sk = ed25519_dalek::SigningKey::from_bytes(&key.ed25519_seed);
+    use ed25519_dalek::Signer;
+    let ed_sig = sk.sign(&m);
+
+    let mut blob = Vec::with_capacity(SIG_LEN);
+    blob.extend_from_slice(enc.as_slice());
+    blob.extend_from_slice(&ed_sig.to_bytes());
+    Ok(blob)
+}
+
+/// Build the composite SSH signature string (string(algo) || string(sig_blob))
+pub fn sign_wire(key: &Composite44Key, msg: &[u8]) -> Result<Vec<u8>, SshError> {
+    let sig_blob = sign(key, msg)?;
+    let mut wire = BytesMut::new();
+    wire.put_u32(SSH_ALGORITHM.len() as u32);
+    wire.put_slice(SSH_ALGORITHM.as_bytes());
+    wire.put_u32(sig_blob.len() as u32);
+    wire.put_slice(&sig_blob);
+    Ok(wire.to_vec())
+}
+
+/// Structural view of a parsed public key blob
+fn parse_public_blob(blob: &[u8]) -> Result<(Vec<u8>, Vec<u8>), SshError> {
+    let mut cursor = BytesMut::from(blob);
+    let algo = read_string(&mut cursor)
+        .ok_or_else(|| SshError::ProtocolError("cannot read algo string at offset 0".into()))?;
+    if String::from_utf8(algo).map_err(|_| SshError::ProtocolError("algo not utf8".into()))? != SSH_ALGORITHM {
+        return Err(SshError::CryptoError("unexpected algo in public blob".into()));
+    }
+    if cursor.len() < 4 {
+        return Err(SshError::ProtocolError("missing inner string length".into()));
+    }
+    let pk_len = cursor.get_u32() as usize;
+    if pk_len != cursor.len() {
+        return Err(SshError::ProtocolError(format!(
+            "inner blob len {} != remaining {} bytes",
+            pk_len, cursor.len()
+        )));
+    }
+    if pk_len != PK_LEN {
+        return Err(SshError::ProtocolError(format!(
+            "inner content len {} != {}", pk_len, PK_LEN
+        )));
+    }
+    let mldsa_pk = cursor[..MLDSA44_PUBLICKEY_LEN].to_vec();
+    let ed_pk = cursor[MLDSA44_PUBLICKEY_LEN..].to_vec();
+    Ok((mldsa_pk, ed_pk))
+}
+
+fn read_string(buf: &mut BytesMut) -> Option<Vec<u8>> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let len = buf.get_u32() as usize;
+    if buf.len() < len {
+        return None;
+    }
+    Some(buf.split_to(len).to_vec())
+}
+
+/// Verify a composite signature against an SSH public key blob.
+///
+/// `public_key_blob`: string(algo) || string(mldsa_pk || ed25519_pk)
+/// `sig_blob`:        mldsa_sig(2420) || ed25519_sig(64)
+///
+/// On failure, the error names which half failed.
+pub fn verify(public_key_blob: &[u8], msg: &[u8], sig_blob: &[u8]) -> Result<(), SshError> {
+    let (mldsa_pk, ed_pk) = parse_public_blob(public_key_blob)?;
+    let m = m_prime(msg);
+
+    if sig_blob.len() != SIG_LEN {
+        return Err(SshError::ProtocolError(format!(
+            "signature blob len {} != {}", sig_blob.len(), SIG_LEN
+        )));
+    }
+    let (mldsa_sig, ed_sig) = sig_blob.split_at(MLDSA44_SIG_LEN);
+
+    // 1. ML-DSA half
+    let mut enc_vk = [0u8; MLDSA44_PUBLICKEY_LEN];
+    enc_vk.copy_from_slice(&mldsa_pk);
+    let vk = VerifyingKey::<MlDsa44>::decode(&hybrid_array::Array::from(enc_vk));
+    let mut enc_sig = [0u8; MLDSA44_SIG_LEN];
+    enc_sig.copy_from_slice(mldsa_sig);
+    let sig_struct = ml_dsa::Signature::<MlDsa44>::decode(&hybrid_array::Array::from(enc_sig))
+        .ok_or_else(|| SshError::CryptoError("ML-DSA signature decode failed".into()))?;
+    if !vk.verify_with_context(&m, LABEL, &sig_struct) {
+        return Err(SshError::CryptoError(
+            "ML-DSA-44 verification failed (M' / Label mismatch)".into(),
+        ));
+    }
+
+    // 2. Ed25519 half
+    let ed_vk = ed25519_dalek::VerifyingKey::from_bytes(&ed_pk.try_into().map_err(|_| {
+        SshError::CryptoError("Ed25519 public key must be 32 bytes".into())
+    })?).map_err(|e| SshError::CryptoError(format!("Ed25519 public key parse: {}", e)))?;
+    let ed_sig_arr: [u8; 64] = ed_sig.try_into().map_err(|_| {
+        SshError::CryptoError("Ed25519 signature must be 64 bytes".into())
+    })?;
+    let ed_sig = ed25519_dalek::Signature::from_bytes(&ed_sig_arr);
+    use ed25519_dalek::Verifier;
+    ed_vk.verify(&m, &ed_sig)
+        .map_err(|e| SshError::CryptoError(format!("Ed25519 verification failed: {}", e)))?;
+
+    Ok(())
+}
+
+/// Verify with an EMPTY ML-DSA context instead of the label context.
+/// This is the guard test harness: OpenSSH-made signatures must FAIL this.
+pub fn verify_with_empty_ml_dsa_ctx(public_key_blob: &[u8], msg: &[u8], sig_blob: &[u8]) -> Result<(), SshError> {
+    let (mldsa_pk, _ed_pk) = parse_public_blob(public_key_blob)?;
+    let m = m_prime(msg);
+    if sig_blob.len() != SIG_LEN {
+        return Err(SshError::ProtocolError("signature blob too short".into()));
+    }
+    let (mldsa_sig, _ed_sig) = sig_blob.split_at(MLDSA44_SIG_LEN);
+    let mut enc_vk = [0u8; MLDSA44_PUBLICKEY_LEN];
+    enc_vk.copy_from_slice(&mldsa_pk);
+    let vk = VerifyingKey::<MlDsa44>::decode(&hybrid_array::Array::from(enc_vk));
+    let mut enc_sig = [0u8; MLDSA44_SIG_LEN];
+    enc_sig.copy_from_slice(mldsa_sig);
+    let sig_struct = ml_dsa::Signature::<MlDsa44>::decode(&hybrid_array::Array::from(enc_sig))
+        .ok_or_else(|| SshError::CryptoError("ML-DSA signature decode failed".into()))?;
+    if !vk.verify_with_context(&m, b"", &sig_struct) {
+        return Err(SshError::CryptoError(
+            "ML-DSA-44 verification failed with empty context (expected)".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_m_prime_layout() {
+        let m = m_prime(b"test");
+        // 32 + 30 + 1 + 64 = 127 bytes
+        assert_eq!(m.len(), 32 + 30 + 1 + 64);
+        assert_eq!(&m[..32], b"CompositeAlgorithmSignatures2025");
+        assert_eq!(&m[32..62], b"COMPSIG-MLDSA44-Ed25519-SHA512");
+        assert_eq!(m[62], 0);
+        let hash = Sha512::digest(b"test");
+        assert_eq!(&m[63..], &hash[..]);
+    }
+
+    #[test]
+    fn test_key_blob_len() {
+        let key = Composite44Key::new([0x42u8; 32], [0x01u8; 32]);
+        let blob = key.ssh_public_key_blob();
+        // string(algo="ssh-mldsa44-ed25519" (20)) || string(1344)
+        assert_eq!(blob.len(), 4 + 19 + 4 + PK_LEN);
+        let algo_len = u32::from_be_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
+        assert_eq!(algo_len, 19);
+        assert_eq!(&blob[4..23], b"ssh-mldsa44-ed25519");
+    }
+}

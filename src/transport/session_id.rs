@@ -153,7 +153,10 @@ pub fn hash_algorithm_for_kex(kex_algorithm: KexAlgorithm) -> HashAlgorithm {
         | KexAlgorithm::DiffieHellmanGroup18Sha512
         | KexAlgorithm::EcdhSha2Nistp384 => HashAlgorithm::Sha384,
         KexAlgorithm::DiffieHellmanGroup14Sha512
-        | KexAlgorithm::EcdhSha2Nistp521 => HashAlgorithm::Sha512,
+        | KexAlgorithm::EcdhSha2Nistp521
+        | KexAlgorithm::Sntrup761X25519Sha512 => HashAlgorithm::Sha512,
+        KexAlgorithm::MlKem768X25519Sha256
+        | KexAlgorithm::MlKem768Nistp256Sha256 => HashAlgorithm::Sha256,
     }
 }
 

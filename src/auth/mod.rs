@@ -6,6 +6,7 @@
 //! - Authentication state machine
 
 pub mod composite;
+pub mod composite44;
 pub mod key;
 pub mod keyboard;
 pub mod methods;
